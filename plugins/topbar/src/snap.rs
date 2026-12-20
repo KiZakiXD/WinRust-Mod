@@ -124,7 +124,7 @@ pub(super) unsafe fn win_num(n: usize) {
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() {
         note_minimize(w);
-        ShowWindow(w, SW_MINIMIZE);
+        ShowWindowAsync(w, SW_MINIMIZE);
     } else {
         bring(w);
     }

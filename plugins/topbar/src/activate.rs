@@ -3,10 +3,10 @@
 
 use super::*;
 
-thread_local! {
-    // windows topbar itself minimized while maximized: they must come back maximized even if the placement flags lost it (#268)
-    pub(super) static WAS_MAX: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
-}
+// windows topbar itself minimized while maximized: they must come back maximized even if the placement flags lost it (#268)
+static WAS_MAX: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+// the thread that switches to other programs' windows
+static SWITCH: Mutex<Option<std::sync::mpsc::Sender<(usize, bool)>>> = Mutex::new(None);
 
 /// SetForegroundWindow that also works when the request comes from a keyboard hook (we have not "received input" then).
 pub(super) unsafe fn force_fg(hw: HWND) {
@@ -25,20 +25,22 @@ pub(super) unsafe fn force_fg_restore_async(hw: HWND) {
 
 /// Records that `w` is being minimized from a maximized state, so `bring` returns it maximized.
 pub(super) unsafe fn note_minimize(w: HWND) {
-    WAS_MAX.with_borrow_mut(|v| {
-        v.retain(|&x| x != w && IsWindow(x) != 0);
-        if IsZoomed(w) != 0 {
-            v.push(w);
-        }
-    });
+    let mut v = WAS_MAX.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|&x| x != w as usize && IsWindow(x as HWND) != 0);
+    if IsZoomed(w) != 0 {
+        v.push(w as usize);
+    }
 }
 
 /// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
 /// other minimized one goes through SwitchToThisWindow, the call Windows' own Alt+Tab makes: it activates and restores in one
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
+/// Restoring, placing and activating another program's window wait until that program answers, and one that was busy
+/// (RustCord drawing, an app stuck for seconds) held the whole bar until then: those windows are switched to on a
+/// thread of their own. Only the newest request waits there, so clicks made meanwhile do not replay one after another.
 pub(crate) unsafe fn bring(w: HWND) {
-    bring_ex(w, false);
+    switch_to(w, false);
 }
 
 /// The drag resting on an app button (#265): its app comes up the moment the drag settles there, and moving the file
@@ -46,7 +48,33 @@ pub(crate) unsafe fn bring(w: HWND) {
 /// window is not confirmed on the bar's thread, because the confirmation spends up to ~120 ms asleep and the tick
 /// that runs the bring would stall the bar's own messages — the drag's too — for that long on every app.
 pub(crate) unsafe fn bring_fast(w: HWND) {
-    bring_ex(w, true);
+    switch_to(w, true);
+}
+
+unsafe fn switch_to(w: HWND, fast: bool) {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() {
+        return bring_ex(w, fast); // our own windows take the foreground on the bar's thread (fg::force)
+    }
+    let mut switch = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    if switch.as_ref().is_some_and(|s| s.send((w as usize, fast)).is_ok()) {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, bool)>();
+    let started = std::thread::Builder::new().name("switch".into()).spawn(move || {
+        while let Ok(mut req) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                req = newer;
+            }
+            unsafe { bring_ex(req.0 as HWND, req.1) };
+        }
+    });
+    if started.is_ok() && tx.send((w as usize, fast)).is_ok() {
+        *switch = Some(tx);
+    } else {
+        bring_ex(w, fast);
+    }
 }
 
 unsafe fn bring_ex(w: HWND, fast: bool) {
@@ -56,7 +84,10 @@ unsafe fn bring_ex(w: HWND, fast: bool) {
     wp.length = size_of::<WINDOWPLACEMENT>() as u32;
     let placed = GetWindowPlacement(w, &mut wp) != 0;
     let was_iconic = IsIconic(w) != 0;
-    let remembered = WAS_MAX.with_borrow_mut(|v| v.iter().position(|&x| x == w).map(|i| { v.swap_remove(i); }));
+    let remembered = {
+        let mut v = WAS_MAX.lock().unwrap_or_else(|e| e.into_inner());
+        v.iter().position(|&x| x == w as usize).map(|i| { v.swap_remove(i); })
+    };
     let was_max = was_iconic && (remembered.is_some() || (placed && wp.flags & RESTORE_TO_MAX != 0));
     if was_max && placed {
         // show it maximized straight away: SwitchToThisWindow first restores it, and maximizing after visibly flickers
