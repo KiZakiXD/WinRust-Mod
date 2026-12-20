@@ -79,6 +79,8 @@ pub(super) fn flip_marker(k: &Path) {
 /// One window, every folder a tab of it (#313).
 pub(super) fn single_marker() -> PathBuf { mixed_marker().with_file_name("single-window") }
 
+pub(super) fn auto_sizes_marker() -> PathBuf { mixed_marker().with_file_name("auto-folder-sizes") }
+
 pub(super) fn mixed_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join("folders-mixed") }
 
 pub(super) fn group_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\group-by-date") }
@@ -406,24 +408,39 @@ fn rows_changed_from(dir: &PathBuf, fresh: &[Row]) -> bool {
     })
 }
 
-/// Row names of the folders in `rows` whose full paths appear in `paths`.
-pub(super) fn folder_names_for(dir: &Path, rows: &[Row], paths: &[PathBuf]) -> Vec<String> {
+/// Row `(name, time)` entries of the folders in `rows` whose full paths appear in `paths`.
+pub(super) fn folder_names_for(dir: &Path, rows: &[Row], paths: &[PathBuf]) -> Vec<(String, u64)> {
     rows.iter()
         .filter(|r| r.dir && !r.hdr && paths.iter().any(|p| *p == dir.join(&r.name)))
-        .map(|r| r.name.clone())
+        .map(|r| (r.name.clone(), r.time))
         .collect()
 }
 
-/// Starts on-demand folder-size walks for the current listing (`unknown_only`: skip folders with a known size).
-pub(super) fn calc_dir_folder_sizes(h: HWND, unknown_only: bool) {
-    let (dir, names) = ST.with_borrow(|st| {
-        let names: Vec<String> = st.rows.iter().chain(st.hidden.iter().flatten())
+/// Starts folder-size walks for the current listing (`unknown_only`: skip folders with a known size).
+pub(super) fn calc_dir_folder_sizes(h: HWND, unknown_only: bool, max_dirs: Option<usize>) {
+    let (dir, items) = ST.with_borrow(|st| {
+        let items: Vec<(String, u64)> = st.rows.iter().chain(st.hidden.iter().flatten())
             .filter(|r| r.dir && !r.hdr && (!unknown_only || r.size == SIZE_UNKNOWN))
-            .map(|r| r.name.clone())
+            .map(|r| (r.name.clone(), r.time))
             .collect();
-        (st.dir.clone(), names)
+        (st.dir.clone(), items)
     });
-    if !names.is_empty() { folder_sizes(h, dir, names); }
+    if !items.is_empty() { folder_sizes(h, dir, items, max_dirs); }
+}
+
+pub(super) fn maybe_auto_calc_folder_sizes(h: HWND, dir: &Path) {
+    let thumbs = ST.with_borrow(|st| st.thumbs);
+    let minimized = unsafe { IsIconic(h) != 0 };
+    if should_auto_calc_folder_sizes(
+        auto_sizes_marker().exists(),
+        thumbs,
+        minimized,
+        ui::searching(),
+        can_calc_folder_sizes(dir),
+        is_drive_root(dir),
+    ) {
+        calc_dir_folder_sizes(h, true, Some(AUTO_SIZE_MAX_DIRS));
+    }
 }
 
 /// True when the desktop listing differs from what is on screen. Folder notifications that change no visible item (for
@@ -584,6 +601,7 @@ fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, mut row
     // before the rows change: anything below may repaint the list, and a picture asked for then under the old
     // listing's number was dropped on arrival while its row stayed "asked", blank until Refresh
     reset_thumbs();
+    if !same { cancel_dir_sizes(); }
     let (list, main_list, glist, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { t.set_dir(dir.clone()); }
         st.dir = dir.clone(); st.rows = rows; st.hidden = hidden; st.collapsed = collapsed;
@@ -625,7 +643,10 @@ fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, mut row
     if let Some(child) = (!desk()).then(|| came_from(&from, &dir)).flatten() {
         select_row(&child);
     }
-    if !desk() { details::refresh(); } // a new folder or a new selection: the details pane follows
+    if !desk() {
+        maybe_auto_calc_folder_sizes(h, &dir);
+        details::refresh(); // a new folder or a new selection: the details pane follows
+    }
 }
 
 /// The folder directly inside `dir` that leads to `from`; None when `from` is not below `dir`.
@@ -698,7 +719,7 @@ fn folder_names_for_selects_only_matching_folders() {
         Row { name: "target".into(), dir: true, size: 100, time: 0, icon: -1, thumb: -2, hdr: false, grp: 0 },
     ];
     let picked = vec![PathBuf::from(r"C:\work\src"), PathBuf::from(r"C:\work\readme.md")];
-    assert_eq!(folder_names_for(dir, &rows, &picked), vec!["src"]);
+    assert_eq!(folder_names_for(dir, &rows, &picked), vec![("src".to_string(), 0)]);
 }
 
 pub(super) fn list_view(list: HWND, drives: bool) {

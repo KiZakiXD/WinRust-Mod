@@ -292,8 +292,8 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
         }
         Ok(sh::MenuChoice::Custom(MENU_LOCATION)) => if let Some(t) = link_target(&paths[0]) { show_in_folder(&t) },
         Ok(sh::MenuChoice::Custom(MENU_CALC_SIZE)) => {
-            let names = ST.with_borrow(|st| folder_names_for(dir, &st.rows, paths));
-            if !names.is_empty() { folder_sizes(h, dir.to_path_buf(), names); }
+            let items = ST.with_borrow(|st| folder_names_for(dir, &st.rows, paths));
+            if !items.is_empty() { folder_sizes(h, dir.to_path_buf(), items, None); }
         }
         Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => properties_many(h, paths),
         Ok(sh::MenuChoice::Custom(MENU_WALLPAPER)) => set_wallpaper(h, &paths[0]),

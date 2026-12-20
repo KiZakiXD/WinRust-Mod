@@ -2,7 +2,8 @@
 //! (split out of main.rs; shares its items through `super::*`).
 
 use super::*;
-use std::sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire}}};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire}}};
 
 /// Server of a bare `\\server` (or `\\server\`) UNC path: no share part. Such a path lists the server's shares.
 pub(super) fn unc_server(p: &Path) -> Option<String> {
@@ -328,6 +329,7 @@ fn prepare_search_list(h: HWND, q: &str, rows: Vec<Row>, title: &str, live: bool
         }
     }
     reset_thumbs(); // before the rows change, as in load()
+    cancel_dir_sizes();
     let n = rows.len();
     let list = ST.with_borrow_mut(|st| {
         if st.grouped_icons { st.list = st.main_list; st.grouped_icons = false; st.hidden = std::array::from_fn(|_| Vec::new()); }
@@ -659,11 +661,92 @@ fn scan_dir(dir: &[u16], budget: &mut usize, stale: &impl Fn() -> bool) -> Liste
     Listed::Ok(bytes, subs)
 }
 
+// Separate from GEN so same-folder refreshes do not abort and restart active walks.
+static DIRSIZE_GEN: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn dir_size_era() -> u32 { DIRSIZE_GEN.load(Relaxed) }
+
+pub(super) fn cancel_dir_sizes() { DIRSIZE_GEN.fetch_add(1, Relaxed); }
+
+pub(super) const AUTO_SIZE_MAX_DIRS: usize = 5_000;
+const MAX_QUEUED_CHUNKS: usize = 128;
+
+pub(super) fn should_auto_calc_folder_sizes(
+    auto_on: bool,
+    thumbs: bool,
+    minimized: bool,
+    searching: bool,
+    can_calc: bool,
+    drive_root: bool,
+) -> bool {
+    auto_on && !thumbs && !minimized && !searching && can_calc && !drive_root
+}
+
+fn dir_count_within_limit(seen: &AtomicUsize, added: usize, max_dirs: Option<usize>) -> bool {
+    let Some(max) = max_dirs else { return true };
+    seen.fetch_add(added, Relaxed).saturating_add(added) <= max
+}
+
+fn can_spill(pending_len: usize, idle: usize, queued_chunks: usize) -> bool {
+    pending_len >= SPILL && idle > 0 && queued_chunks < MAX_QUEUED_CHUNKS
+}
+
+struct InFlight { era: u32, active: HashMap<String, (u64, bool)> }
+
+fn inflight() -> &'static Mutex<InFlight> {
+    static ACTIVE: OnceLock<Mutex<InFlight>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(InFlight { era: 0, active: HashMap::new() }))
+}
+
+fn claim_inflight(era: u32, name: &str, time: u64, capped: bool) -> bool {
+    let Ok(mut st) = inflight().lock() else { return true };
+    if st.era != era {
+        st.era = era;
+        st.active.clear();
+    }
+    match st.active.get(name) {
+        Some(&(cur_time, cur_capped)) if cur_time == time && (cur_capped == capped || !cur_capped) => return false,
+        _ => {}
+    }
+    st.active.insert(name.to_string(), (time, capped));
+    true
+}
+
+fn clear_inflight(era: u32, name: &str, time: u64, capped: bool) {
+    let Ok(mut st) = inflight().lock() else { return };
+    if st.era == era && st.active.get(name) == Some(&(time, capped)) {
+        st.active.remove(name);
+    }
+}
+
+struct Flight { era: u32, name: String, time: u64, capped: bool }
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        if !self.capped { clear_inflight(self.era, &self.name, self.time, false); }
+    }
+}
+
 /// One folder row being counted: bytes found so far and how many walkers are still busy with a part of it.
-struct Agg { era: u32, hw: usize, name: String, total: AtomicU64, remaining: AtomicUsize }
+struct Agg {
+    flight: Flight,
+    hw: usize,
+    total: AtomicU64,
+    remaining: AtomicUsize,
+    dirs_seen: AtomicUsize,
+    max_dirs: Option<usize>,
+    aborted: AtomicBool,
+}
 
 /// The jobs of the folder-size walkers: one folder row to start, or a bundle of directories a busy walker handed over.
-enum Job { Root { era: u32, hw: usize, dir: Arc<PathBuf>, name: String }, Chunk { agg: Arc<Agg>, dirs: Vec<Vec<u16>> } }
+enum Job {
+    Root { flight: Flight, hw: usize, dir: Arc<PathBuf>, max_dirs: Option<usize> },
+    Chunk { agg: Arc<Agg>, dirs: Vec<Vec<u16>> },
+}
+
+struct WorkQueue { roots: VecDeque<Job>, chunks: VecDeque<Job>, idle: usize }
+
+struct Pool { q: Mutex<WorkQueue>, cv: Condvar }
 
 /// A walker with this many directories in hand hands half of them to a free walker: one huge folder (Windows, WinSxS,
 /// Program Files) is shared by all four, while a small folder finishes in one go.
@@ -671,10 +754,10 @@ const SPILL: usize = 24;
 
 /// Folder sizes found this session, by folder path: (the folder's write time ticks when it was walked, its bytes).
 /// A tab or folder opened again shows the size at once; a folder whose write time moved is walked again.
-static SIZES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, u64)>>> = std::sync::OnceLock::new();
+static SIZES: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();
 
-fn sizes() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, u64)>> {
-    SIZES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn sizes() -> &'static Mutex<HashMap<PathBuf, (u64, u64)>> {
+    SIZES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Fills in the folder sizes found earlier this session for the folder rows of `dir` (before they are sorted).
@@ -694,79 +777,109 @@ pub(super) fn remember_size(path: &Path, time: u64, bytes: u64) {
     if let Ok(mut sizes) = sizes().lock() { sizes.insert(path.to_path_buf(), (time, bytes)); }
 }
 
-/// True when `dir` is a local folder where on-demand folder size walks make sense.
+/// True when `dir` is a local folder where folder size walks make sense.
 pub(super) fn can_calc_folder_sizes(dir: &Path) -> bool {
     !desk() && !this_pc(dir) && !sh::is_portable(&dir.to_path_buf())
         && !dir.to_string_lossy().starts_with(r"\\") && zipx::split_zip(dir).is_none()
 }
 
-/// Fills the Size column of the requested folders in `dir` in the background with four walkers; a new listing stops them.
+/// Fills the Size column of `items` `(name, time)` in `dir` with four background walkers.
+/// `max_dirs` caps auto-walks so huge trees bail out blank instead of saturating disk I/O.
 /// Shortcut: walks with FindFirstFileEx (no MFT, no cache); a spinning HDD is skipped so walking folders does
 /// not saturate mechanical disks with recursive seeks.
-pub(super) fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
+pub(super) fn folder_sizes(h: HWND, dir: PathBuf, items: Vec<(String, u64)>, max_dirs: Option<usize>) {
     // a running copy or delete job is using the disks: do not add folder-size walks on top of it
-    if names.is_empty() || !can_calc_folder_sizes(&dir) || jobs::busy() { return; }
-    type Tx = std::sync::mpsc::Sender<Job>;
-    static DIRSIZE_TX: std::sync::OnceLock<Tx> = std::sync::OnceLock::new();
-    let tx = DIRSIZE_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let rx = Arc::new(std::sync::Mutex::new(rx)); // the walkers take jobs from the one queue
+    if items.is_empty() || !can_calc_folder_sizes(&dir) || jobs::busy() { return; }
+    static DIRSIZE_POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+    let pool = DIRSIZE_POOL.get_or_init(|| {
+        let pool = Arc::new(Pool { q: Mutex::new(WorkQueue { roots: VecDeque::new(), chunks: VecDeque::new(), idle: 0 }), cv: Condvar::new() });
         for _ in 0..4 {
-            let (rx, tx) = (rx.clone(), tx.clone());
+            let pool = pool.clone();
             std::thread::spawn(move || {
                 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
                 loop {
-                    let next = match rx.lock() { Ok(g) => g.recv(), Err(_) => break };
-                    let Ok(job) = next else { break };
+                    let job = {
+                        let Ok(mut q) = pool.q.lock() else { break };
+                        loop {
+                            if let Some(job) = q.chunks.pop_front().or_else(|| q.roots.pop_front()) {
+                                break job;
+                            }
+                            q.idle += 1;
+                            q = match pool.cv.wait(q) { Ok(g) => g, Err(_) => return };
+                            q.idle = q.idle.saturating_sub(1);
+                        }
+                    };
                     let mut budget = 32;
                     match job {
-                        Job::Root { era, hw, dir, name } => {
-                            if GEN.load(Relaxed) != era { continue; }
+                        Job::Root { flight, hw, dir, max_dirs } => {
+                            if dir_size_era() != flight.era { continue; }
                             // Probing the volume can block. Keep it off the UI thread.
                             if jobs::seek_penalty(&dir) { continue; }
-                            let folder = dir.join(&name);
-                            if !walkable(&folder) { continue; } // gone, or a junction / cloud placeholder: no size
-                            // the folder's own files, then its subfolders go to `walk`
-                            let (bytes, subs) = match scan_dir(&wide_path(&folder), &mut budget, &|| GEN.load(Relaxed) != era) {
+                            let folder = dir.join(&flight.name);
+                            if !walkable(&folder) { continue; }
+                            let era = flight.era;
+                            let (bytes, subs) = match scan_dir(&wide_path(&folder), &mut budget, &|| dir_size_era() != era) {
                                 Listed::Ok(bytes, subs) => (bytes, subs),
-                                _ => continue, // the folder itself cannot be opened, or the listing changed: no size
+                                _ => continue,
                             };
-                            let agg = Arc::new(Agg { era, hw, name, total: AtomicU64::new(bytes), remaining: AtomicUsize::new(1) });
-                            walk(&tx, &agg, subs, &mut budget);
+                            let dirs_seen = AtomicUsize::new(1);
+                            if !dir_count_within_limit(&dirs_seen, subs.len(), max_dirs) { continue; }
+                            let agg = Arc::new(Agg { flight, hw, total: AtomicU64::new(bytes), remaining: AtomicUsize::new(1), dirs_seen, max_dirs, aborted: AtomicBool::new(false) });
+                            walk(&pool, &agg, subs, &mut budget);
                         }
                         Job::Chunk { agg, dirs } => {
-                            if GEN.load(Relaxed) != agg.era { continue; } // a new listing: this part is dropped
-                            walk(&tx, &agg, dirs, &mut budget);
+                            if dir_size_era() != agg.flight.era || agg.aborted.load(Acquire) { continue; }
+                            walk(&pool, &agg, dirs, &mut budget);
                         }
                     }
                 }
             });
         }
-        tx
+        pool
     });
     let dir = Arc::new(dir);
-    let era = GEN.load(Relaxed);
-    for name in names { let _ = tx.send(Job::Root { era, hw: h as usize, dir: dir.clone(), name }); }
+    let era = dir_size_era();
+    let capped = max_dirs.is_some();
+    let mut queued = Vec::new();
+    for (name, time) in items {
+        if claim_inflight(era, &name, time, capped) {
+            queued.push(Job::Root { flight: Flight { era, name, time, capped }, hw: h as usize, dir: dir.clone(), max_dirs });
+        }
+    }
+    if queued.is_empty() { return; }
+    if let Ok(mut q) = pool.q.lock() {
+        q.roots.extend(queued);
+    }
+    pool.cv.notify_all();
 }
 
-/// Walks the directories in `dirs` depth-first: adds their file bytes to `agg` and puts each subfolder on the stack.
-/// With a full stack half of it goes to the shared queue as a `Chunk` for another walker. Out of work, the walker
-/// reports to `finish`; a changed listing drops the walk without a report.
-fn walk(tx: &std::sync::mpsc::Sender<Job>, agg: &Arc<Agg>, mut dirs: Vec<Vec<u16>>, budget: &mut usize) {
-    let stale = || GEN.load(Relaxed) != agg.era;
+/// Walks the directories in `dirs` depth-first, spilling half only when another worker is idle and the chunk queue has room.
+fn walk(pool: &Arc<Pool>, agg: &Arc<Agg>, mut dirs: Vec<Vec<u16>>, budget: &mut usize) {
+    let stale = || dir_size_era() != agg.flight.era || agg.aborted.load(Acquire);
     let mut bytes = 0u64;
     while let Some(dir) = dirs.pop() {
         match scan_dir(&dir, budget, &stale) {
             Listed::Cancelled => return,
-            Listed::Unreadable => {} // an unreadable subfolder adds nothing
+            Listed::Unreadable => {}
             Listed::Ok(n, subs) => {
+                if !dir_count_within_limit(&agg.dirs_seen, subs.len(), agg.max_dirs) {
+                    agg.aborted.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
                 bytes = bytes.saturating_add(n);
                 dirs.extend(subs);
                 if dirs.len() >= SPILL {
-                    let chunk: Vec<Vec<u16>> = dirs.drain(dirs.len() / 2..).collect();
-                    agg.remaining.fetch_add(1, Relaxed);
-                    if tx.send(Job::Chunk { agg: agg.clone(), dirs: chunk }).is_err() { agg.remaining.fetch_sub(1, Relaxed); }
+                    let mut pushed = false;
+                    if let Ok(mut q) = pool.q.lock() {
+                        if can_spill(dirs.len(), q.idle, q.chunks.len()) {
+                            let chunk: Vec<Vec<u16>> = dirs.drain(dirs.len() / 2..).collect();
+                            agg.remaining.fetch_add(1, Relaxed);
+                            q.chunks.push_back(Job::Chunk { agg: agg.clone(), dirs: chunk });
+                            pushed = true;
+                        }
+                    }
+                    if pushed { pool.cv.notify_one(); }
                 }
             }
         }
@@ -776,16 +889,15 @@ fn walk(tx: &std::sync::mpsc::Sender<Job>, agg: &Arc<Agg>, mut dirs: Vec<Vec<u16
     finish(agg);
 }
 
-/// A walker is done with a part of `agg`'s folder: the last one posts the total (unless the listing changed).
 fn finish(agg: &Agg) {
-    if agg.remaining.fetch_sub(1, AcqRel) == 1 && GEN.load(Relaxed) == agg.era {
-        post_size(agg.era, agg.hw, &agg.name, agg.total.load(Acquire));
+    if agg.remaining.fetch_sub(1, AcqRel) == 1 && !agg.aborted.load(Acquire) && dir_size_era() == agg.flight.era {
+        post_size(agg.flight.era, agg.hw, &agg.flight.name, agg.flight.time, agg.total.load(Acquire));
     }
 }
 
 /// Hands a folder size to the UI thread (`WM_DIRSIZE`); the window frees the box. If the window is gone, free it here.
-fn post_size(era: u32, hw: usize, name: &str, bytes: u64) {
-    let reply = Box::into_raw(Box::new((era, name.to_string(), bytes)));
+fn post_size(era: u32, hw: usize, name: &str, time: u64, bytes: u64) {
+    let reply = Box::into_raw(Box::new((era, name.to_string(), time, bytes)));
     if unsafe { PostMessageW(hw as HWND, WM_DIRSIZE, reply as usize, 0) } == 0 {
         unsafe { drop(Box::from_raw(reply)) };
     }
@@ -812,6 +924,62 @@ fn folder_sizes_walk_yields_between_directories_and_drops_cancelled_walks() {
     fs::remove_file(root.join("a")).unwrap();
     fs::remove_dir(nested).unwrap();
     fs::remove_dir(root).unwrap();
+}
+
+#[cfg(test)]
+mod folder_size_guard_tests {
+    use super::*;
+
+    #[test]
+    fn auto_calc_folder_sizes_requires_all_guards() {
+        assert!(should_auto_calc_folder_sizes(true, false, false, false, true, false));
+        assert!(!should_auto_calc_folder_sizes(false, false, false, false, true, false));
+        assert!(!should_auto_calc_folder_sizes(true, true, false, false, true, false));
+        assert!(!should_auto_calc_folder_sizes(true, false, true, false, true, false));
+        assert!(!should_auto_calc_folder_sizes(true, false, false, true, true, false));
+        assert!(!should_auto_calc_folder_sizes(true, false, false, false, false, false));
+        assert!(!should_auto_calc_folder_sizes(true, false, false, false, true, true));
+    }
+
+    #[test]
+    fn dir_count_within_limit_caps_auto_walks_only() {
+        let unlimited = AtomicUsize::new(1);
+        assert!(dir_count_within_limit(&unlimited, AUTO_SIZE_MAX_DIRS * 2, None));
+        let capped = AtomicUsize::new(1);
+        assert!(dir_count_within_limit(&capped, 3, Some(4)));
+        assert!(!dir_count_within_limit(&capped, 1, Some(4)));
+    }
+
+    #[test]
+    fn can_spill_waits_for_idle_worker_and_queue_cap() {
+        assert!(can_spill(SPILL, 1, 0));
+        assert!(!can_spill(SPILL - 1, 1, 0));
+        assert!(!can_spill(SPILL, 0, 0));
+        assert!(!can_spill(SPILL, 1, MAX_QUEUED_CHUNKS));
+    }
+
+    #[test]
+    fn inflight_deduplicates_matching_version_and_upgrades_capped_walk() {
+        let era = 700_001;
+        assert!(claim_inflight(era, "alpha", 10, true));
+        assert!(!claim_inflight(era, "alpha", 10, true));
+        assert!(claim_inflight(era, "alpha", 10, false));
+        assert!(!claim_inflight(era, "alpha", 10, true));
+        clear_inflight(era, "alpha", 10, true);
+        assert!(!claim_inflight(era, "alpha", 10, false));
+        assert!(claim_inflight(era, "alpha", 11, false));
+        clear_inflight(era, "alpha", 10, false);
+        assert!(!claim_inflight(era, "alpha", 11, false));
+        clear_inflight(era, "alpha", 11, false);
+        assert!(claim_inflight(era, "alpha", 11, true));
+        assert!(claim_inflight(era + 1, "alpha", 11, true));
+        drop(Flight { era: era + 1, name: "alpha".into(), time: 11, capped: true });
+        assert!(!claim_inflight(era + 1, "alpha", 11, true));
+        assert!(claim_inflight(era + 1, "alpha", 11, false));
+        drop(Flight { era: era + 1, name: "alpha".into(), time: 11, capped: false });
+        assert!(claim_inflight(era + 1, "alpha", 11, false));
+        clear_inflight(era + 1, "alpha", 11, false);
+    }
 }
 
 #[cfg(test)]

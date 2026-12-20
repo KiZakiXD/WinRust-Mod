@@ -165,7 +165,7 @@ static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false); // Ctrl+H
 static NAV: AtomicBool = AtomicBool::new(false); // loading from the back / forward trail: do not record it again
 const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up, 5 address bar (sent from the message loop for Alt+key)
 const WM_DESKCHANGED: u32 = WM_APP + 9; // something appeared or vanished on the desktop
-const WM_DIRSIZE: u32 = WM_APP + 7; // folder-size worker -> UI: wp = Box<(era, folder name, bytes)> (#147)
+const WM_DIRSIZE: u32 = WM_APP + 7; // folder-size worker -> UI: wp = Box<(era, folder name, time, bytes)> (#147)
 const WM_SELECT: u32 = WM_APP + 8; // wp = Box<String>: the row to select once the window is up (started with /select)
 const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" from another rust-explorer that gave way to this window
 const WM_RETRY: u32 = WM_APP + 11; // a rename refused for bad characters: explain and reopen its editor (#683)
@@ -2578,8 +2578,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     desk::size_workerw(cw, ch);
                     desk::check_live(h, list);
                 } else {
+                    static WAS_MINIMIZED: AtomicBool = AtomicBool::new(false);
                     ui::layout_children(cw, ch);
                     InvalidateRect(h, ptr::null(), 0);
+                    if wp == SIZE_MINIMIZED as usize {
+                        WAS_MINIMIZED.store(true, Relaxed);
+                    } else if WAS_MINIMIZED.swap(false, Relaxed) && ST.with_borrow(|st| !st.dir.as_os_str().is_empty()) {
+                        let dir = cur_dir();
+                        maybe_auto_calc_folder_sizes(h, &dir);
+                    }
                 }
                 0
             }
@@ -2664,30 +2671,45 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_DIRSIZE => {
-                let (era, name, n) = *Box::from_raw(wp as *mut (u32, String, u64));
-                if era == GEN.load(Relaxed) {
+                let (era, name, walked_time, n) = *Box::from_raw(wp as *mut (u32, String, u64, u64));
+                if !ui::searching() && era == dir_size_era() {
                     let (list, main, row, known) = ST.with_borrow_mut(|st| {
                         let dir = st.dir.clone();
                         let mut row = None;
                         let mut time = None;
                         for (i, r) in st.rows.iter_mut().enumerate() {
-                            if r.dir && r.name == name { r.size = n; row = Some(i); time = Some(r.time); break; }
+                            if r.dir && r.name == name {
+                                if r.time == walked_time {
+                                    r.size = n;
+                                    row = Some(i);
+                                    time = Some(r.time);
+                                }
+                                break;
+                            }
                         }
-                        if row.is_none() { // a folder of a collapsed date group is not in the list right now
+                        if row.is_none() && time.is_none() { // a folder of a collapsed date group is not in the list right now
                             for r in st.hidden.iter_mut().flatten() {
-                                if r.dir && r.name == name { r.size = n; time = Some(r.time); break; }
+                                if r.dir && r.name == name {
+                                    if r.time == walked_time {
+                                        r.size = n;
+                                        time = Some(r.time);
+                                    }
+                                    break;
+                                }
                             }
                         }
                         (st.list, st.main_list, row, time.map(|t| (dir.join(&name), t)))
                     });
-                    if let Some((path, time)) = known { remember_size(&path, time, n); } // the next listing shows it at once
-                    if let Some(i) = row { put(list, LVM_REDRAWITEMS, i, i as isize); }
-                    if !desk() && !ui::searching() {
-                        ui::folder_size_fits(main, n);
-                        // sorted by Size: sort again once the burst of sizes settles, with the same items selected
-                        if SORT_COL.load(Relaxed) == 3 { SetTimer(h, 12, 120, None); }
+                    if let Some((path, time)) = known {
+                        remember_size(&path, time, n); // the next listing shows it at once
+                        if let Some(i) = row { put(list, LVM_REDRAWITEMS, i, i as isize); }
+                        if !desk() && !ui::searching() {
+                            ui::folder_size_fits(main, n);
+                            // sorted by Size: sort again once the burst of sizes settles, with the same items selected
+                            if SORT_COL.load(Relaxed) == 3 { SetTimer(h, 12, 120, None); }
+                        }
+                        details::refresh();
                     }
-                    details::refresh();
                 }
                 0
             }
@@ -2804,7 +2826,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
             WM_CLOSE if defer_move_close() => 0,
-            WM_DESTROY => { GEN.fetch_add(1, Relaxed); if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { GEN.fetch_add(1, Relaxed); cancel_dir_sizes(); if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }

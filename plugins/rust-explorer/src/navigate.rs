@@ -404,6 +404,7 @@ pub(super) fn toggle_view(h: HWND) {
     } else {
         let _ = fs::remove_file(&f);
     }
+    if on { cancel_dir_sizes(); }
     reload(h); // picks the view's list (details, plain icons or the date-grouped icon list) and lays it out
 }
 

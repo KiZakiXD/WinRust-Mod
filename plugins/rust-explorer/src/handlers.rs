@@ -360,7 +360,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 reset_thumbs();
                 if ST.with_borrow(|st| st.thumbs) { ui::thumb_spacing(list); } // rows moved: fit their labels again
                 put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
-                if c == 3 && !desk() { calc_dir_folder_sizes(h, true); }
+                if c == 3 && !desk() { calc_dir_folder_sizes(h, true, None); }
             }
             LVN_BEGINDRAG => {
                 let (_, _, paths) = selected();
