@@ -159,6 +159,19 @@ pub fn set_timeout(t: Timeout, i: usize) {
     }
 }
 
+/// "Auto (Seimbang)" / "Hemat": the mode picked, and where Auto currently lands.
+/// The profile names are the Mod's own, the same in every language.
+pub fn profile_text() -> String {
+    use winrust_common::power::{Profile, ProfileMode, profile, profile_mode};
+    let name = |p: Profile| match p { Profile::Hemat => "Hemat", Profile::Seimbang => "Seimbang", Profile::Estetik => "Estetik" };
+    match profile_mode() {
+        ProfileMode::Auto => format!("Auto ({})", name(profile())),
+        ProfileMode::Hemat => "Hemat".into(),
+        ProfileMode::Seimbang => "Seimbang".into(),
+        ProfileMode::Estetik => "Estetik".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,15 +198,3 @@ mod tests {
     }
 }
 
-/// "Auto (Seimbang)" / "Hemat": the mode picked, and where Auto currently lands.
-/// The profile names are the Mod's own, the same in every language.
-pub fn profile_text() -> String {
-    use winrust_common::power::{Profile, ProfileMode, profile, profile_mode};
-    let name = |p: Profile| match p { Profile::Hemat => "Hemat", Profile::Seimbang => "Seimbang", Profile::Estetik => "Estetik" };
-    match profile_mode() {
-        ProfileMode::Auto => format!("Auto ({})", name(profile())),
-        ProfileMode::Hemat => "Hemat".into(),
-        ProfileMode::Seimbang => "Seimbang".into(),
-        ProfileMode::Estetik => "Estetik".into(),
-    }
-}
