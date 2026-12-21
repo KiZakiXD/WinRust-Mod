@@ -60,6 +60,29 @@ impl Journal {
         run("reg", &["add", key, "/v", name, "/t", ty, "/d", data, "/f"])
     }
 
+    /// Like `set_reg`, but a refused write (tamper protection/AV denying an
+    /// HKLM value, #1285) is a warning, not a failed install: `what` says
+    /// what will not work, the raw reg.exe error follows it. Recording the
+    /// old value stays fatal — without it there is no undo. true = written.
+    pub(crate) fn set_reg_soft(&self, what: &str, key: &str, name: &str, ty: &str, data: &str) -> Result<bool, String> {
+        self.record(Entry::Reg { key: key.into(), name: name.into(), old: reg_get(key, name) })?;
+        match run("reg", &["add", key, "/v", name, "/t", ty, "/d", data, "/f"]) {
+            Ok(()) => Ok(true),
+            Err(e) => { soft(what, Err(e)); Ok(false) }
+        }
+    }
+
+    /// Same split for a service start type (WSearch).
+    pub(crate) fn set_svc_soft(&self, what: &str, name: &str, mode: &str) -> Result<bool, String> {
+        let k = svc_key(name);
+        let old = svc_mode(reg_dword(&k, "Start"), reg_dword(&k, "DelayedAutostart")).ok_or(tf!("служба {name}: неизвестный тип запуска", "service {name}: unknown start type"))?;
+        self.record(Entry::Svc { name: name.into(), mode: old.into() })?;
+        match run("sc.exe", &["config", name, "start=", mode]) {
+            Ok(()) => Ok(true),
+            Err(e) => { soft(what, Err(e)); Ok(false) }
+        }
+    }
+
     pub(crate) fn set_svc(&self, name: &str, mode: &str) -> Result<(), String> {
         let k = svc_key(name);
         let old = svc_mode(reg_dword(&k, "Start"), reg_dword(&k, "DelayedAutostart")).ok_or(tf!("служба {name}: неизвестный тип запуска", "service {name}: unknown start type", ja: "サービス {name}: 開始の種類が不明です", pt: "serviço {name}: tipo de início desconhecido", zh: "服务 {name}：未知的启动类型", es: "servicio {name}: tipo de inicio desconocido", de: "Dienst {name}: unbekannter Starttyp", fr: "service {name} : type de démarrage inconnu", tr: "servis {name}: bilinemeyen başlangıç tipi", tw: "服務 {name}：未知的啟動類型"))?;
@@ -83,6 +106,8 @@ fn restore(e: &Entry) -> Result<(), String> {
     match e {
         // the change itself may have failed: a value that is not there is already restored
         Entry::Reg { key, name, old: None } => run("reg", &["delete", key, "/v", name, "/f"]).or_else(|e| if reg_get(key, name).is_none() { Ok(()) } else { Err(e) }),
+        // a write that was refused at install left the old value in place: nothing to put back
+        Entry::Reg { key, name, old: Some((ty, d)) } if reg_get(key, name).as_ref() == Some(&(ty.clone(), d.clone())) => Ok(()),
         Entry::Reg { key, name, old: Some((ty, d)) } => run("reg", &["add", key, "/v", name, "/t", ty, "/d", d, "/f"]).or_else(|e| {
             // UCPD denies this cosmetic value: never block uninstall (#299)
             if name != "SearchboxTaskbarMode" { return Err(e); }

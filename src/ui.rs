@@ -886,14 +886,14 @@ pub(crate) fn apply(h: isize) -> Result<String, String> {
 
 fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<String, String> {
     *STEPS.lock().unwrap() = steps.clone();
-    let (mut added, mut removed, mut failed, mut warned) = (Vec::new(), Vec::new(), Vec::new(), false);
+    let (mut added, mut removed, mut failed, mut warned) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, install) in steps {
         JOB.store(i, Relaxed);
         unsafe { InvalidateRect(h as HWND, null(), 0) };
         let r = if install { install_plugin(i) } else { uninstall_plugin(i) };
         match r {
             Ok(_) => {
-                warned |= !WARN.lock().unwrap().is_empty(); // each step clears the list first
+                warned.extend(WARN.lock().unwrap().iter().cloned()); // each step clears the list first
                 if install { added.push(PLUGINS[i].title.get()) } else { removed.push(PLUGINS[i].title.get()) }
                 RESULTS.lock().unwrap().push((i, install, None));
             }
@@ -916,7 +916,7 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
     if !failed.is_empty() {
         return Err(format!("{}.{}", failed.join("; "), if done.is_empty() { String::new() } else { format!(" {done}.") }));
     }
-    let note = if warned { t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " There are warnings (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告があります (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Há avisos (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 有警告（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Hay advertencias (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Es gibt Warnungen (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Il y a des avertissements (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar var (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 發生警告（請參閱 %ProgramData%\\plugin-launcher\\install.log）。") } else { "" };
+    let note = if warned.is_empty() { String::new() } else { format!(" {}: {} (see %ProgramData%\\plugin-launcher\\install.log).", t!("Предупреждения", "Warnings"), warned.join("; ")) };
     Ok(format!("{done}.{note}"))
 }
 

@@ -50,15 +50,21 @@ pub(crate) fn install() -> Result<(), String> {
         // with the desktop user's normal token (launch::program): started from here it would inherit admin rights, and
         // every file opened from search would run elevated too.
         let _ = winrust_common::launch::program(&dst.to_string_lossy());
-        if has_wsearch() {
-            j.set_svc("WSearch", "disabled")?;
-            let _ = run("sc.exe", &["stop", "WSearch"]);
-        } else {
-            WARN.lock().unwrap().push(t!("службы Windows Search (WSearch) нет в этой системе: шаг пропущен", "the Windows Search service (WSearch) does not exist on this system: step skipped", ja: "Windows Search サービス (WSearch) がこのシステムに存在しません: 手順をスキップしました", pt: "o serviço Pesquisa do Windows (WSearch) não existe neste sistema: etapa ignorada", zh: "此系统上不存在 Windows Search 服务（WSearch）：已跳过该步骤", es: "el servicio Búsqueda de Windows (WSearch) no existe en este sistema: paso omitido", de: "Der Windows-Suchdienst (WSearch) existiert auf diesem System nicht: Schritt übersprungen", fr: "le service Windows Search (WSearch) n’existe pas sur ce système : étape ignorée", tr: "Bu sistemde Windows Arama hizmeti (WSearch) mevcut değil: adım atlandı", tw: "此系統上不存在 Windows Search 服務（WSearch）：已略過此步驟").into());
-        }
         // SearchHost.exe (the Start/Win+S search UI) is not a service, so it gets the same IFEO trick as taskmgr: Windows runs `cmd /c exit` instead.
-        j.set_reg(SH_KEY, "Debugger", "REG_SZ", "cmd.exe /c exit")?;
-        let _ = run("taskkill", &["/f", "/im", "SearchHost.exe"]);
+        // Refused (protected registry, #1285): the launcher still installs; Windows Search is left
+        // fully on rather than leaving SearchHost alive over a dead index.
+        let blocked = j.set_reg_soft(t!("поиск Windows не отключён: запись IFEO для SearchHost.exe отклонена, Win+S останется поиском Windows", "Windows Search was left on: the IFEO write for SearchHost.exe was refused, Win+S stays Windows search"), SH_KEY, "Debugger", "REG_SZ", "cmd.exe /c exit")?;
+        log(&format!("ifeo SearchHost.exe: {}", if blocked { "ok" } else { "refused" }));
+        if blocked {
+            let _ = run("taskkill", &["/f", "/im", "SearchHost.exe"]);
+            if has_wsearch() {
+                // refused here is only waste (the index keeps running behind a blocked SearchHost), not breakage
+                j.set_svc_soft(t!("служба Windows Search не отключена, индексация продолжит работу", "the Windows Search service was not disabled, indexing keeps running"), "WSearch", "disabled")?;
+                let _ = run("sc.exe", &["stop", "WSearch"]);
+            } else {
+                WARN.lock().unwrap().push(t!("службы Windows Search (WSearch) нет в этой системе: шаг пропущен", "the Windows Search service (WSearch) does not exist on this system: step skipped").into());
+            }
+        }
         // cosmetic, and UCPD may deny it (#299)
         soft("SearchboxTaskbarMode", j.set_reg(SB_KEY, "SearchboxTaskbarMode", "REG_DWORD", "0"));
         Ok(())

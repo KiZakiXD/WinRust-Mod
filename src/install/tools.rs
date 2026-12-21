@@ -132,36 +132,53 @@ fn wt_redirected(key: &str) -> bool {
 }
 
 /// IFEO Debugger, as for Task Manager: the system files stay untouched. Another program's Debugger is left alone.
-fn wt_redirect() -> Result<(), String> {
+/// A refused write (#1285) degrades per exe: that one program stays Windows', the rest still redirect.
+fn wt_redirect() {
     let exe = format!("\"{}\"", wt_dir().join("wintools.exe").display());
     for name in WT_REPLACES {
         let key = ifeo(name);
         if reg_str(&key, "Debugger").is_some() && !wt_redirected(&key) {
             soft(name, Err(tf!("уже заменён другой программой, не трогаю", "already replaced by another program, left alone")));
+            log(&format!("ifeo {name}: skipped"));
             continue;
         }
-        // Windows 11 filters notepad.exe to its Store app, which skips the Debugger above
-        if reg_dword(&key, "UseFilter") == Some(1) {
-            run("reg", &["add", &key, "/v", "WinRustUseFilter", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-            run("reg", &["add", &key, "/v", "UseFilter", "/t", "REG_DWORD", "/d", "0", "/f"])?;
+        if let Err(e) = run("reg", &["add", &key, "/v", "Debugger", "/t", "REG_SZ", "/d", &exe, "/f"]) {
+            soft(&tf!("{name} останется программой Windows: запись IFEO отклонена", "{name} stays the Windows program: the IFEO write was refused"), Err(e));
+            log(&format!("ifeo {name}: refused"));
+            continue; // UseFilter untouched: no redirect, no filter change to undo
         }
-        run("reg", &["add", &key, "/v", "Debugger", "/t", "REG_SZ", "/d", &exe, "/f"])?;
+        log(&format!("ifeo {name}: ok"));
+        // Windows 11 filters notepad.exe to its Store app, which skips the Debugger above.
+        // The marker first: without it uninstall would not know to put the filter back.
+        if reg_dword(&key, "UseFilter") == Some(1) {
+            match run("reg", &["add", &key, "/v", "WinRustUseFilter", "/t", "REG_DWORD", "/d", "1", "/f"]) {
+                Ok(()) => soft(&tf!("{name}: фильтр Windows 11 не отключён, приложение из Store может открываться вместо нашего", "{name}: the Windows 11 filter was not turned off, the Store app may open instead of ours"), run("reg", &["add", &key, "/v", "UseFilter", "/t", "REG_DWORD", "/d", "0", "/f"])),
+                Err(e) => soft(&tf!("{name}: фильтр Windows 11 не отключён, приложение из Store может открываться вместо нашего", "{name}: the Windows 11 filter was not turned off, the Store app may open instead of ours"), Err(e)),
+            }
+        }
     }
-    Ok(())
 }
 
 fn wt_restore() -> Result<(), String> {
+    // every exe is tried; a failure stays fatal before the exe is deleted,
+    // or Windows' program would point at a Debugger that is gone
+    let mut errs = Vec::new();
     for name in WT_REPLACES {
         let key = ifeo(name);
         if wt_redirected(&key) {
-            run("reg", &["delete", &key, "/v", "Debugger", "/f"])?;
+            if let Err(e) = run("reg", &["delete", &key, "/v", "Debugger", "/f"]) {
+                errs.push(format!("{name}: {e}"));
+            }
         }
         if reg_dword(&key, "WinRustUseFilter") == Some(1) {
-            run("reg", &["add", &key, "/v", "UseFilter", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-            run("reg", &["delete", &key, "/v", "WinRustUseFilter", "/f"])?;
+            // only clear the marker once the filter is back
+            match run("reg", &["add", &key, "/v", "UseFilter", "/t", "REG_DWORD", "/d", "1", "/f"]) {
+                Ok(()) => { let _ = run("reg", &["delete", &key, "/v", "WinRustUseFilter", "/f"]); }
+                Err(e) => errs.push(format!("{name} UseFilter: {e}")),
+            }
         }
     }
-    Ok(())
+    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
 }
 
 fn wt_unlink() {
@@ -183,7 +200,8 @@ pub(crate) fn wt_install() -> Result<(), String> {
         soft(en, run("powershell", &["-NoProfile", "-Command", &script]).and_then(|_| fs::rename(&made, start_lnk(t!(ru, en))).map_err(|e| e.to_string())));
     }
     soft("Open with", wt_open_with());
-    wt_redirect()
+    wt_redirect();
+    Ok(())
 }
 
 /// (ProgID, name in "Open with", tool, what it is, extensions).
