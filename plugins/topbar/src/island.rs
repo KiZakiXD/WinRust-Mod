@@ -26,10 +26,16 @@ fn dwell_ms() -> u64 {
     if i18n::power::hemat() { d.max(240) } else { d }
 }
 /// The animation's pace (IslandSpeed): the spring runs on this many seconds per real second.
+fn anim_off() -> bool { crate::opt(Opt::IslandSpeed) >= 3 }
 fn speed() -> f32 {
-    // Hemat: a shorter animation, not a plainer one
-    if i18n::power::hemat() { 1.8 } else { [1.0, 1.8, 0.55][crate::opt(Opt::IslandSpeed).min(2) as usize] }
+    // Hemat: a shorter animation, not a plainer one; a manual Off wins over every profile
+    if anim_off() { 100.0 } else if i18n::power::hemat() { 1.45 } else { [1.0, 1.8, 0.55][crate::opt(Opt::IslandSpeed).min(2) as usize] }
 }
+fn music_on() -> bool { crate::opt(Opt::NoIslandMusic) == 0 }
+fn notes_on() -> bool { crate::opt(Opt::NoIslandNotes) == 0 }
+fn system_on() -> bool { crate::opt(Opt::NoIslandSystem) == 0 }
+fn timer_on() -> bool { crate::opt(Opt::NoIslandTimer) == 0 }
+fn eq_ms() -> u32 { match winrust_common::power::profile() { winrust_common::power::Profile::Hemat => 0, winrust_common::power::Profile::Seimbang => 50, winrust_common::power::Profile::Estetik => 33 } }
 fn stats() -> bool {
     crate::opt(Opt::IslandStats) != 0 && !i18n::power::hemat()
 }
@@ -46,6 +52,7 @@ const COMPACT: (f32, f32) = (92.0, 24.0); // the clock (when asked for), a runni
 const COMPACT_WIDE: (f32, f32) = (172.0, 24.0); // the clock pill while music plays: the equalizer and the title
 const COMPACT_STATS: (f32, f32) = (300.0, 24.0); // the clock pill with the PC's stats (IslandStats)
 const HUD: (f32, f32) = (196.0, 28.0); // a change, shown for a moment
+const NOTE: (f32, f32) = (320.0, 64.0); // a notification: app tile, app, one line of body
 const EXPANDED: (f32, f32) = (304.0, 106.0); // with a player: track, position, controls
 const EXPANDED_IDLE: (f32, f32) = (288.0, 82.0); // nothing playing: the time, the buttons, the date
 const TOP_GAP: f32 = 5.0; // above a floating island
@@ -60,6 +67,7 @@ const G_MUTE: &str = "\u{E74F}";
 const G_OUTPUT: &str = "\u{E7F5}";
 const G_SHOT: &str = "\u{E722}";
 const G_TIMER: &str = "\u{E916}";
+const G_WIFI: &str = "\u{E701}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Size {
@@ -85,11 +93,23 @@ pub(crate) enum Btn {
 }
 
 /// A change the island shows for a moment: an icon with a level (0..100) or, when the level is -1, a line of text.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind { Track = 1, System = 2, Note = 3, Alarm = 4 }
 struct Hud {
     glyph: &'static str,
     text: String,
+    body: String, // a notification's line under its app (empty otherwise)
     level: i32,
     until: u64,
+    dur: u64,
+    kind: Kind,
+}
+/// A new flash replaces the one showing unless a stronger one still has time to be read.
+fn hud_wins(new: Kind, cur: Option<(Kind, u64)>) -> bool {
+    match cur { None => true, Some((k, left)) => new >= k || left < 600 }
+}
+fn hud_width(text: &str, level: i32, kind: Kind) -> f32 {
+    if kind == Kind::Note { NOTE.0 } else if level >= 0 { HUD.0 } else { (52.0 + 7.2 * text.chars().count() as f32).clamp(HUD.0, 300.0) }
 }
 
 struct State {
@@ -128,6 +148,12 @@ struct State {
     bright: Option<i32>,
     no_lcd: bool,
     last_bright: u64,
+    hud_level: f32,
+    hot_t: f32,
+    bat_pct: i32,
+    wifi: Option<bool>,
+    tw: f32,
+    th: f32,
 }
 
 thread_local! {
@@ -135,7 +161,7 @@ thread_local! {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, block: false, enter: 0, left: 0, pt: (0, 0), moved: 0,
         hot: None, hud: None, track: String::new(), phase: 0.0, shown: false, through: true, dirty: false, last_frame: 0, last_draw: 0,
         last_poll: 0, last_watch: 0, last_top: 0, burst: 0, timer_end: 0, vol: None, out: String::new(), ac: None, bright: None,
-        no_lcd: false, last_bright: 0,
+        no_lcd: false, last_bright: 0, hud_level: 0.0, hot_t: 0.0, bat_pct: -1, wifi: None, tw: 0.0, th: 0.0,
     }) };
 }
 thread_local! {
@@ -145,8 +171,12 @@ static POLLING: AtomicBool = AtomicBool::new(false);
 static HWND_ISL: AtomicIsize = AtomicIsize::new(0); // for the media events' threads and the keyboard hook
 
 impl State {
-    fn flash(&mut self, glyph: &'static str, text: String, level: i32, ms: u64) {
-        self.hud = Some(Hud { glyph, text, level, until: now() + ms });
+    fn flash(&mut self, glyph: &'static str, text: String, level: i32, ms: u64) { self.flash_kind(Kind::System, glyph, text, String::new(), level, ms); }
+    fn flash_kind(&mut self, kind: Kind, glyph: &'static str, text: String, body: String, level: i32, ms: u64) {
+        let cur = self.hud.as_ref().map(|h| (h.kind, h.until.saturating_sub(now())));
+        if !hud_wins(kind, cur) { return; }
+        if level >= 0 && self.hud.as_ref().is_none_or(|h| h.level < 0) { self.hud_level = level as f32; }
+        self.hud = Some(Hud { glyph, text, body, level, until: now() + ms, dur: ms, kind });
         self.dirty = true;
     }
 }
@@ -202,13 +232,16 @@ pub(crate) fn stays_open(over: bool, quiet: u64, pinned: bool) -> bool {
 
 /// Which size the island wants now. Pure, so the rules have tests. `open`: the pointer opened it or a click keeps it
 /// open; `hud`: it has a change to show; `rest`: the setting (rest_mode); `covered`: a maximized window is under it.
-pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: bool, stats: bool) -> Size {
+pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: bool, stats: bool) -> Size { target_live(open, hud, rest, timer, covered, stats, false) }
+pub(crate) fn target_live(open: bool, hud: bool, rest: u32, timer: bool, covered: bool, stats: bool, live: bool) -> Size {
     if open {
         Size::Expanded
     } else if hud {
         Size::Hud
     } else if timer {
         Size::Compact // its countdown: the user asked for it
+    } else if live && rest != 1 && !covered {
+        Size::Compact // music playing is a live activity, even over the resting line
     } else if stats && !covered {
         Size::Compact // the stats live in the clock pill, whatever is left at rest
     } else {
@@ -220,14 +253,14 @@ pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: boo
     }
 }
 
-fn dims(s: Size, wide: bool, has_media: bool) -> (f32, f32) {
+fn dims_hud(s: Size, wide: bool, has_media: bool, hud: Option<(f32, f32)>) -> (f32, f32) {
     let (w, h) = match s {
         Size::Hidden => (NUB.0, 2.0),
         Size::Nub => NUB,
         Size::Compact if wide => COMPACT_WIDE,
         Size::Compact if stats() => COMPACT_STATS,
         Size::Compact => COMPACT,
-        Size::Hud => HUD,
+        Size::Hud => hud.unwrap_or(HUD),
         Size::Expanded if has_media => EXPANDED,
         Size::Expanded => EXPANDED_IDLE,
     };
@@ -235,15 +268,17 @@ fn dims(s: Size, wide: bool, has_media: bool) -> (f32, f32) {
     (w, h + if notch() && !matches!(s, Size::Hidden | Size::Nub) { NOTCH_EXTRA } else { 0.0 })
 }
 
-/// One step of a critically-damped-ish spring toward `to` (Apple's island overshoots a touch: so does this).
-pub(crate) fn spring(mut x: f32, mut v: f32, to: f32, dt: f32) -> (f32, f32) {
-    const K: f32 = 700.0; // stiffness: open / close in about a quarter second
-    const D: f32 = 48.0; // damping: a hint of overshoot
+/// One step of a spring toward `to`: expand overshoots a touch, collapse does not.
+fn spring_params(expand: bool, vertical: bool) -> (f32, f32) {
+    match (expand, vertical) { (true, false) => (600.0, 40.0), (true, true) => (560.0, 42.0), (false, _) => (760.0, 54.0) }
+}
+pub(crate) fn spring(x: f32, v: f32, to: f32, dt: f32) -> (f32, f32) { spring_kd(x, v, to, dt, 600.0, 40.0) }
+fn spring_kd(mut x: f32, mut v: f32, to: f32, dt: f32, k: f32, d: f32) -> (f32, f32) {
     // small fixed sub-steps: a late frame (50 ms) must not make the spring blow up
     let n = (dt / 0.004).ceil().max(1.0) as u32;
     let h = dt / n as f32;
     for _ in 0..n {
-        v += (K * (to - x) - D * v) * h;
+        v += (k * (to - x) - d * v) * h;
         x += v * h;
     }
     (x, v)
@@ -333,8 +368,10 @@ pub(crate) unsafe fn update() {
             (s.w, s.h) = (NUB.0 * 0.5, 2.0); // grows in from a dot
         });
     }
-    poll_media();
-    watch_media();
+    if on() && music_on() {
+        poll_media();
+        watch_media();
+    }
     let h = ST.with_borrow_mut(|s| {
         s.dirty = true;
         s.hwnd
@@ -432,13 +469,14 @@ unsafe fn covered() -> bool {
 
 /// A line the island shows for a few seconds. Does nothing while the island, or its showing of changes, is off,
 /// and on any thread but the bar's.
-fn announce(glyph: &'static str, text: &str, ms: u64) {
+fn announce(glyph: &'static str, text: &str, ms: u64) { announce_kind(Kind::Alarm, glyph, text, "", ms); }
+fn announce_kind(kind: Kind, glyph: &'static str, text: &str, body: &str, ms: u64) {
     if !hud_on() {
         return;
     }
     let h = ST.with_borrow_mut(|s| {
         if !s.hwnd.is_null() {
-            s.flash(glyph, text.to_string(), -1, ms);
+            s.flash_kind(kind, glyph, text.to_string(), body.to_string(), -1, ms);
         }
         s.hwnd
     });
@@ -449,17 +487,20 @@ fn announce(glyph: &'static str, text: &str, ms: u64) {
 
 /// A reminder fell due.
 pub(crate) fn remind(text: &str) {
-    announce(G_BELL, text, 6000);
+    if timer_on() { announce(G_BELL, text, 6000); }
 }
 
 /// A notification came in (the bar shows them itself when Explorer is not there to).
 pub(crate) fn note(app: &str, text: &str) {
-    let line = if text.is_empty() { app.to_string() } else { format!("{app}: {}", text.lines().next().unwrap_or("")) };
-    announce(G_BELL, &line, 4000);
+    if !notes_on() { return; }
+    let body = text.lines().next().unwrap_or("").trim();
+    let (app, body) = if app.is_empty() { (body, "") } else { (app, body) };
+    announce_kind(Kind::Note, G_BELL, app, body, 4500);
 }
 
 /// From the keyboard hook's thread: a volume key (0) or Caps Lock (1) went down.
 pub(crate) fn keys(kind: usize) {
+    if !system_on() { return; }
     let h = HWND_ISL.load(Relaxed) as HWND;
     if !h.is_null() {
         unsafe { PostMessageW(h, WM_KEYS, kind, 0) };
@@ -483,14 +524,14 @@ unsafe fn watch(t: u64) {
         let rang = s.timer_end != 0 && t >= s.timer_end;
         if rang {
             s.timer_end = 0;
-            s.flash(G_TIMER, t!("Таймер закончился", "Timer finished").to_string(), -1, 6000);
+            if timer_on() { s.flash_kind(Kind::Alarm, G_TIMER, t!("Таймер закончился", "Timer finished").to_string(), String::new(), -1, 6000); }
         }
         rang
     });
     if rang {
         windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40);
     }
-    if !hud_on() {
+    if !hud_on() || !system_on() {
         return;
     }
     // The bar reads the volume once a second and whenever it changes it itself: that copy costs nothing. Asking the
@@ -501,7 +542,8 @@ unsafe fn watch(t: u64) {
     let vol = Some(VOL.get()).filter(|v| v.0 >= 0);
     let name = OUTPUT_NAME.with_borrow(Clone::clone);
     let (pct, ac) = BAT.get();
-    let bright = ST.with_borrow(|s| !s.no_lcd && t.saturating_sub(s.last_bright) >= 500).then(crate::fly::brightness_fast);
+    let bright_ms = match winrust_common::power::profile() { winrust_common::power::Profile::Hemat => 2000, winrust_common::power::Profile::Seimbang => 1000, winrust_common::power::Profile::Estetik => 500 };
+    let bright = ST.with_borrow(|s| !s.no_lcd && t.saturating_sub(s.last_bright) >= bright_ms).then(crate::fly::brightness_fast);
     ST.with_borrow_mut(|s| {
         let open = s.hover || s.pinned; // an open island shows these in its own buttons
         if let Some(v) = vol {
@@ -525,8 +567,19 @@ unsafe fn watch(t: u64) {
             s.flash(if ac { "\u{E83E}" } else { "\u{E83F}" }, format!("{what} {pct}%"), -1, 2400);
         }
         if pct >= 0 {
+            // crossing a low threshold on battery is news; sitting under it is not
+            if !ac && !open && s.bat_pct > 20 && pct <= 20 || !ac && !open && s.bat_pct > 10 && pct <= 10 {
+                s.flash_kind(Kind::Note, "\u{E83F}", format!("{} {pct}%", t!("Батарея разряжается", "Battery low")), String::new(), -1, 4000);
+            }
+            s.bat_pct = pct;
             s.ac = Some(ac);
         }
+        let wifi = WIFI.get() >= 0;
+        if s.wifi.is_some_and(|w| w != wifi) && !open {
+            let what = if wifi { t!("Wi-Fi подключён", "Wi-Fi connected") } else { t!("Wi-Fi отключён", "Wi-Fi disconnected") };
+            s.flash(G_WIFI, what.to_string(), -1, 2400);
+        }
+        s.wifi = Some(wifi);
         if let Some(b) = bright {
             s.last_bright = t;
             match b {
@@ -553,46 +606,67 @@ unsafe fn step(fs: bool) -> bool {
     let (hwnd, moving, draw) = ST.with_borrow_mut(|s| {
         // a new track is named for a moment
         let title = m.as_ref().map(|m| m.title.clone()).unwrap_or_default();
-        if !title.is_empty() && title != s.track && !s.track.is_empty() && show && !(s.hover || s.pinned) {
-            s.flash(G_NOTE, title.clone(), -1, 2600);
+        if music_on() && !title.is_empty() && title != s.track && !s.track.is_empty() && show && !(s.hover || s.pinned) {
+            s.flash_kind(Kind::Track, G_NOTE, title.clone(), m.as_ref().map(|m| m.artist.clone()).unwrap_or_default(), -1, 2600);
         }
         s.track = title;
+        // a strong flash that arrives while open waits its turn instead of expiring unseen
+        if (s.hover || s.pinned) && s.hud.as_ref().is_some_and(|h| h.kind >= Kind::Note) {
+            if let Some(h) = &mut s.hud { h.until = t + h.dur; }
+        }
         if s.hud.as_ref().is_some_and(|h| t >= h.until) {
             s.hud = None;
             s.dirty = true;
         }
-        let timer = s.timer_end != 0;
-        let size = target(s.hover || s.pinned, s.hud.is_some(), rest_mode(), timer, cov, stats());
-        let wide = playing && !timer;
-        let (tw, th) = dims(size, wide, m.is_some());
+        let timer = s.timer_end != 0 && timer_on();
+        let live = playing && music_on();
+        let size = target_live(s.hover || s.pinned, s.hud.is_some(), rest_mode(), timer, cov, stats(), live);
+        let wide = live && !timer;
+        let hud_dims = s.hud.as_ref().map(|h| if h.kind == Kind::Note { NOTE } else { (hud_width(&h.text, h.level, h.kind), HUD.1) });
+        let (tw, th) = dims_hud(size, wide, m.is_some() && music_on(), hud_dims);
+        (s.tw, s.th) = (tw, th);
         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
-        let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05) * speed();
+        let dt_real = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
+        let dt = dt_real * speed();
         s.last_frame = t;
-        (s.w, s.vw) = spring(s.w, s.vw, tw, dt);
-        (s.h, s.vh) = spring(s.h, s.vh, th, dt);
+        if anim_off() {
+            (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
+        } else {
+            // one spring family per axis, velocity kept: a new target mid-flight bends the morph, never jumps it
+            let (kw, dw) = spring_params(tw >= s.w, false);
+            let (kh, dh) = spring_params(th >= s.h, true);
+            (s.w, s.vw) = spring_kd(s.w, s.vw, tw, dt, kw, dw);
+            (s.h, s.vh) = spring_kd(s.h, s.vh, th, dt, kh, dh);
+        }
+        if let Some(h) = &s.hud {
+            if h.level >= 0 { s.hud_level += (h.level as f32 - s.hud_level) * (1.0 - (-dt_real / 0.06).exp()); }
+        }
+        let hot_to = if s.hot.is_some() { 1.0 } else { 0.0 };
+        s.hot_t += (hot_to - s.hot_t) * (1.0 - (-dt_real / 0.07).exp());
+        if (s.hot_t - hot_to).abs() < 0.02 { s.hot_t = hot_to; }
         let ta = match size {
             _ if !on() || fs => 0.0,
             Size::Hidden => 0.0,
             Size::Nub => NUB_ALPHA,
             _ => 1.0,
         };
-        s.alpha += (ta - s.alpha) * 0.3;
+        s.alpha = if anim_off() { ta } else { s.alpha + (ta - s.alpha) * (1.0 - (-dt_real / 0.045).exp()) };
         if (s.alpha - ta).abs() < 0.01 {
             s.alpha = ta;
         }
-        if playing {
-            s.phase += dt;
+        if playing && eq_ms() > 0 && !anim_off() {
+            s.phase += dt_real; // the equalizer keeps real time in every profile
         }
-        let settled = (s.w - tw).abs() < 0.3 && (s.h - th).abs() < 0.3 && s.vw.abs() < 1.0 && s.vh.abs() < 1.0 && s.alpha == ta;
+        let settled = (s.w - tw).abs() < 0.5 && (s.h - th).abs() < 0.5 && s.vw.abs() < 8.0 && s.vh.abs() < 8.0 && s.alpha == ta;
         if settled {
             (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
         }
         // the equalizer moves in the clock pill while music plays; an open island is drawn while the pointer is on it anyway
-        let animating = !settled || (wide && size == Size::Compact && s.alpha > 0.0);
+        let animating = !settled || (wide && size == Size::Compact && s.alpha > 0.0 && eq_ms() > 0 && !anim_off()) || (s.hot_t > 0.0 && s.hot_t < 1.0);
         // at rest the clock and the countdown are drawn once a second; the line never changes (drawn again now and
         // then all the same: the colours or the screen's scale may have)
         let every = if matches!(size, Size::Nub | Size::Hidden) { 10_000 } else { 1000 };
-        let draw = animating || s.dirty || s.hover || t.saturating_sub(s.last_draw) >= every;
+        let draw = animating || s.dirty || t.saturating_sub(s.last_draw) >= every;
         if draw {
             s.last_draw = t;
             s.dirty = false;
@@ -621,8 +695,8 @@ fn next_reminder() -> Option<String> {
 
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
 unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
-    let (lw, lh, alpha, phase, hot, timer_end) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end));
-    let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.glyph, h.text.clone(), h.level)));
+    let (lw, lh, alpha, phase, hot, timer_end, hud_level, hot_t, open) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end, s.hud_level, s.hot_t, s.hover || s.pinned));
+    let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.glyph, h.text.clone(), h.level, h.body.clone(), h.kind)));
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
     let sx = crate::barmon::left() + (crate::barmon::width() - w) / 2;
     let sy = top_y();
@@ -659,6 +733,21 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let inset = sc(1).max(1) as f32;
     let (iy, ih) = if notch() { (0.0, h as f32 - inset) } else { (inset, h as f32 - 2.0 * inset) };
     gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(bg));
+    // fake dark glass: a vertical gradient and a specular top edge, painted once per frame on the
+    // canvas that already exists -- no backdrop capture, no blur, solid in every profile
+    if lh > COMPACT.1 {
+        let top_c = if crate::mac() { rgb(30, 32, 38) } else { mix(bg, white, 0.10) };
+        let rows = 12;
+        for i in 0..rows {
+            let y0 = iy + ih * i as f32 / rows as f32;
+            let c = mix(top_c, bg, i as f32 / (rows - 1) as f32);
+            gp_rounded(dc, inset, y0, w as f32 - 2.0 * inset, ih / rows as f32 + 1.0, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(c));
+        }
+        if !i18n::power::hemat() {
+            let sx0 = radius / 2.0;
+            round_fill(dc, RECT { left: sx0 as i32, top: (iy + inset) as i32, right: (w as f32 - sx0) as i32, bottom: (iy + inset) as i32 + sc(1).max(1) }, mix(top_c, white, 0.35), sc(1).max(1) as f32);
+        }
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let fonts = island_fonts();
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
@@ -666,8 +755,22 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let (time, _) = clock_texts();
     let timer = timer_end != 0;
     let left_ms = timer_end.saturating_sub(now()) as i64 + 999;
-    if lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0 {
-        // open
+    let reveal = anim::smooth(40.0, 68.0, lh);
+    if !open && hud.as_ref().is_some_and(|h| h.4 == Kind::Note) && lh > 40.0 {
+        // a notification: app tile with its initial, the app, one line of body; it collapses by itself
+        let (_, app, _, body, _) = hud.clone().unwrap();
+        let (white, dim) = (mix(bg, white, reveal), mix(bg, dim, reveal));
+        let tile = RECT { left: sc(12), top: top_pad + sc(12), right: sc(52), bottom: top_pad + sc(52) };
+        round_fill(dc, tile, mix(bg, accent, 0.30 * reveal), sc(24) as f32);
+        SelectObject(dc, fonts.title);
+        let initial: String = app.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "!".into());
+        text(dc, &initial, tile, white, DT_CENTER);
+        text(dc, &app, RECT { left: sc(62), top: top_pad + sc(10), right: w - sc(14), bottom: top_pad + sc(30) }, white, DT_LEFT);
+        SelectObject(dc, fonts.small);
+        text(dc, &body, RECT { left: sc(62), top: top_pad + sc(31), right: w - sc(14), bottom: top_pad + sc(52) }, dim, DT_LEFT);
+    } else if lh > if i18n::power::hemat() { 53.0 } else { 40.0 } {
+        // open; content fades in with the morph instead of popping at a threshold
+        let (white, dim, accent) = (mix(bg, white, reveal), mix(bg, dim, reveal), mix(bg, accent, reveal));
         let y = |v: i32| top_pad + sc(v);
         let btns = buttons(w, h, m.is_some(), timer, DATE_W.get());
         let muted = VOL.get().1;
@@ -734,6 +837,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             for (r, b) in &btns {
                 let d = (r.bottom - r.top) as f32;
                 let is_hot = hot == Some(*b);
+                let hot_k = if is_hot { hot_t } else { 0.0 };
                 SelectObject(dc, fonts.glyph);
                 match b {
                     Btn::Date => {} // drawn with the date line above
@@ -746,7 +850,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                         round_fill(dc, RECT { right: x.max(r.left + th), ..bar }, if is_hot { accent } else { wash(0.85) }, th as f32);
                     }
                     Btn::Play => {
-                        round_fill(dc, *r, if is_hot { mix(accent, white, 0.15) } else { accent }, d);
+                        round_fill(dc, *r, mix(accent, white, 0.15 * hot_k), d);
                         text(dc, if m.is_some_and(|m| m.playing) { "\u{E769}" } else { "\u{E768}" }, *r, on_accent(), DT_CENTER);
                     }
                     Btn::Prev | Btn::Next => {
@@ -762,7 +866,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                     }
                     _ => {
                         let lit = *b == Btn::Mute && muted;
-                        round_fill(dc, *r, if lit { mix(bg, accent, if is_hot { 0.6 } else { 0.45 }) } else { wash(if is_hot { 0.22 } else { 0.11 }) }, d);
+                        round_fill(dc, *r, if lit { mix(bg, accent, if is_hot { 0.6 } else { 0.45 }) } else { wash(0.11 + 0.11 * hot_k) }, d);
                         let g = match b {
                             Btn::Mute if muted => G_MUTE,
                             Btn::Mute => "\u{E767}",
@@ -776,7 +880,9 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             }
         }
     } else if h > sc(16) {
-        if let Some((glyph, line1, level)) = hud {
+        let fade = 1.0 - anim::smooth(28.0, 53.0, lh);
+        let (white, dim, accent) = (mix(bg, white, fade), mix(bg, dim, fade), mix(bg, accent, fade));
+        if let Some((glyph, line1, level, body, kind)) = hud.clone() {
             // a change: its icon, then a level or a line of text
             SelectObject(dc, fonts.glyph);
             text(dc, glyph, RECT { left: sc(9), top: top_pad, right: sc(33), bottom: h }, white, DT_CENTER);
@@ -785,13 +891,14 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 let bar = RECT { left: x0, top: mid - th / 2, right: x1, bottom: mid - th / 2 + th };
                 round_fill(dc, bar, wash(0.2), th as f32);
                 if level > 0 {
-                    round_fill(dc, RECT { right: (x0 + (x1 - x0) * level.min(100) / 100).max(x0 + th), ..bar }, white, th as f32);
+                    round_fill(dc, RECT { right: (x0 + ((x1 - x0) as f32 * hud_level.clamp(0.0, 100.0) / 100.0) as i32).max(x0 + th), ..bar }, white, th as f32);
                 }
                 SelectObject(dc, fonts.small);
-                text(dc, &format!("{level}%"), RECT { left: w - sc(46), top: top_pad, right: w - sc(12), bottom: h }, dim, DT_RIGHT);
+                text(dc, &format!("{}%", hud_level.round() as i32), RECT { left: w - sc(46), top: top_pad, right: w - sc(12), bottom: h }, dim, DT_RIGHT);
             } else {
                 SelectObject(dc, fonts.semi);
-                text(dc, &line1, RECT { left: sc(38), top: top_pad, right: w - sc(14), bottom: h }, white, DT_LEFT);
+                let shown = if kind == Kind::Track && !body.is_empty() { format!("{line1} — {body}") } else { line1.clone() };
+                text(dc, &shown, RECT { left: sc(38), top: top_pad, right: w - sc(14), bottom: h }, white, DT_LEFT);
             }
         } else if timer {
             SelectObject(dc, fonts.glyph);
@@ -803,6 +910,10 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
             equalizer(dc, sc(12), mid, phase, accent);
             SelectObject(dc, fonts.small);
             text(dc, &m.title, RECT { left: sc(38), top: top_pad, right: w - sc(12), bottom: h }, white, DT_LEFT);
+            if m.len > 0 {
+                let pw = ((w - sc(24)) as i64 * pos_now(m) / m.len) as i32;
+                round_fill(dc, RECT { left: sc(12), top: h - sc(3), right: sc(12) + pw.max(sc(2)), bottom: h - sc(1) }, accent, sc(2) as f32);
+            }
         } else if stats() && lw > (COMPACT.0 + COMPACT_STATS.0) / 2.0 {
             // the clock, then the processor, the memory and the network
             SelectObject(dc, fonts.semi);
@@ -860,7 +971,7 @@ unsafe fn equalizer(dc: HDC, x: i32, mid: i32, phase: f32, c: u32) {
     let (bw, gap, maxh) = (sc(3).max(2), sc(2).max(1), sc(14) as f32);
     for i in 0..4 {
         let k = (phase * (5.0 + i as f32 * 1.7) + i as f32 * 1.3).sin() * 0.5 + 0.5;
-        let bh = (maxh * (0.3 + 0.7 * k)).round() as i32;
+        let bh = (maxh * if i18n::power::hemat() { 0.45 + 0.25 * k } else { 0.3 + 0.7 * k }).round() as i32;
         let bx = x + i * (bw + gap);
         round_fill(dc, RECT { left: bx, top: mid - bh / 2, right: bx + bw, bottom: mid - bh / 2 + bh }, c, bw as f32);
     }
@@ -1072,18 +1183,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let moving = step(fs) || changed;
             // full frame rate only while the shape moves; the equalizer alone gets 20 fps; at rest ten looks a second
             let (hover, alpha, burst) = ST.with_borrow(|s| (s.hover, s.alpha, t < s.burst));
-            let shape_moves = ST.with_borrow(|s| s.vw.abs() > 1.0 || s.vh.abs() > 1.0 || (s.alpha > 0.0 && s.alpha < 1.0 && s.alpha != NUB_ALPHA));
+            let shape_moves = ST.with_borrow(|s| (s.w - s.tw).abs() > 0.5 || (s.h - s.th).abs() > 0.5 || (s.alpha > 0.0 && s.alpha < 1.0 && s.alpha != NUB_ALPHA));
             let ms = if shape_moves || changed {
                 FRAME_MS
             } else if waiting || burst {
                 FRAME_MS * 2 // the pointer rests on the edge, or the volume is about to change
             } else if moving {
-                50 // only the equalizer moves
+                eq_ms().max(FRAME_MS) // only the equalizer moves, at the profile's pace
             } else if hover {
                 FRAME_MS * 4 // watching the pointer over the buttons
             } else {
                 if ST.with_borrow_mut(|s| {
-                    let due = t.saturating_sub(s.last_top) >= 1000;
+                    let due = t.saturating_sub(s.last_top) >= match winrust_common::power::profile() { winrust_common::power::Profile::Hemat => 10_000, winrust_common::power::Profile::Seimbang => 5_000, winrust_common::power::Profile::Estetik => 2_000 };
                     if due {
                         s.last_top = t;
                     }
@@ -1096,7 +1207,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 if dwell_ms() >= 240 { WATCH_MS * 2 } else { WATCH_MS }
             };
             // the media is read on time whatever moves: the equalizer's 50 ms ticks used to skip the poll for good
-            if ST.with_borrow(|s| t.saturating_sub(s.last_poll) >= if s.hover || s.pinned { POLL_MS } else { POLL_REST_MS }) {
+            let poll_ms = match winrust_common::power::profile() { winrust_common::power::Profile::Hemat => (3_000, 60_000), winrust_common::power::Profile::Seimbang => (2_000, 30_000), winrust_common::power::Profile::Estetik => (POLL_MS, POLL_REST_MS) };
+            if on() && music_on() && ST.with_borrow(|s| t.saturating_sub(s.last_poll) >= if s.hover || s.pinned { poll_ms.0 } else { poll_ms.1 }) {
                 ST.with_borrow_mut(|s| s.last_poll = t);
                 poll_media();
             }
@@ -1286,6 +1398,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hud_priority_and_width() {
+        assert!(hud_wins(Kind::Note, Some((Kind::System, 2000))));
+        assert!(!hud_wins(Kind::System, Some((Kind::Note, 2000))));
+        assert!(hud_wins(Kind::System, Some((Kind::Note, 300))));
+        assert_eq!(hud_width("x", 50, Kind::System), HUD.0);
+        assert_eq!(hud_width("x", -1, Kind::Note), NOTE.0);
+        assert!(hud_width(&"x".repeat(200), -1, Kind::System) <= 300.0);
+    }
+
+    #[test]
+    fn live_music_promotes_but_respects_rest() {
+        assert_eq!(target_live(false, false, 0, false, false, false, true), Size::Compact);
+        assert_eq!(target_live(false, false, 1, false, false, false, true), Size::Hidden);
+        assert_eq!(target_live(false, false, 0, false, true, false, true), Size::Nub);
+        assert_eq!(target_live(false, false, 0, true, false, true, true), Size::Compact);
+    }
+
+    #[test]
+    fn spring_interrupt_never_jumps() {
+        let (mut x, mut v) = (36.0f32, 0.0f32);
+        for _ in 0..6 { (x, v) = spring_kd(x, v, 304.0, 1.0 / 60.0, 600.0, 40.0); }
+        let before = x;
+        (x, v) = spring_kd(x, v, 92.0, 1.0 / 60.0, 760.0, 54.0); // collapse mid-flight
+        assert!((x - before).abs() < 30.0, "jumped {before} -> {x}");
+        for _ in 0..180 { (x, v) = spring_kd(x, v, 92.0, 1.0 / 60.0, 760.0, 54.0); }
+        assert!((x - 92.0).abs() < 0.5);
     }
 
     #[test]
