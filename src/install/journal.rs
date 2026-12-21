@@ -46,17 +46,33 @@ impl Journal {
     }
 
     /// Writes `e` down before the change it describes; a value already in the journal keeps its original.
-    fn record(&self, e: Entry) -> Result<(), String> {
-        if self.entries()?.iter().any(|x| x.same(&e)) {
-            return Ok(());
+    /// true = this call added the entry (so a refused write can take it back out again).
+    fn record(&self, e: &Entry) -> Result<bool, String> {
+        if self.entries()?.iter().any(|x| x.same(e)) {
+            return Ok(false);
         }
         let line = e.line().ok_or(tf!("не могу сохранить старое значение: {e:?}", "cannot save the old value: {e:?}", ja: "古い値を保存できません: {e:?}", pt: "não foi possível salvar o valor antigo: {e:?}", zh: "无法保存旧值：{e:?}", es: "no se puede guardar el valor anterior: {e:?}", de: "Der alte Wert kann nicht gespeichert werden: {e:?}", fr: "impossible d’enregistrer l’ancienne valeur : {e:?}", tr: "Eski değer kaydedilemiyor: {e:?}", tw: "無法儲存舊值：{e:?}"))?;
         let mut f = fs::OpenOptions::new().append(true).open(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
-        writeln!(f, "{line}").and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", self.0.display()))
+        writeln!(f, "{line}").and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", self.0.display()))?;
+        Ok(true)
+    }
+
+    /// Takes back an entry `record` just added when the write it guarded was refused: nothing changed, so undo must
+    /// never replay it over a value another program writes later. Only the last matching line goes.
+    fn unrecord(&self, e: &Entry) -> Result<(), String> {
+        let Some(line) = e.line() else { return Ok(()) };
+        let text = fs::read_to_string(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
+        let mut lines: Vec<&str> = text.lines().collect();
+        if let Some(i) = lines.iter().rposition(|l| *l == line) {
+            lines.remove(i);
+        }
+        let out: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let mut f = fs::OpenOptions::new().write(true).truncate(true).open(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
+        f.write_all(out.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", self.0.display()))
     }
 
     pub(crate) fn set_reg(&self, key: &str, name: &str, ty: &str, data: &str) -> Result<(), String> {
-        self.record(Entry::Reg { key: key.into(), name: name.into(), old: reg_get(key, name) })?;
+        self.record(&Entry::Reg { key: key.into(), name: name.into(), old: reg_get(key, name) })?;
         run("reg", &["add", key, "/v", name, "/t", ty, "/d", data, "/f"])
     }
 
@@ -65,10 +81,11 @@ impl Journal {
     /// what will not work, the raw reg.exe error follows it. Recording the
     /// old value stays fatal — without it there is no undo. true = written.
     pub(crate) fn set_reg_soft(&self, what: &str, key: &str, name: &str, ty: &str, data: &str) -> Result<bool, String> {
-        self.record(Entry::Reg { key: key.into(), name: name.into(), old: reg_get(key, name) })?;
+        let e = Entry::Reg { key: key.into(), name: name.into(), old: reg_get(key, name) };
+        let added = self.record(&e)?;
         match run("reg", &["add", key, "/v", name, "/t", ty, "/d", data, "/f"]) {
             Ok(()) => Ok(true),
-            Err(e) => { soft(what, Err(e)); Ok(false) }
+            Err(err) => { if added { self.unrecord(&e)?; } soft(what, Err(err)); Ok(false) }
         }
     }
 
@@ -76,17 +93,18 @@ impl Journal {
     pub(crate) fn set_svc_soft(&self, what: &str, name: &str, mode: &str) -> Result<bool, String> {
         let k = svc_key(name);
         let old = svc_mode(reg_dword(&k, "Start"), reg_dword(&k, "DelayedAutostart")).ok_or(tf!("служба {name}: неизвестный тип запуска", "service {name}: unknown start type"))?;
-        self.record(Entry::Svc { name: name.into(), mode: old.into() })?;
+        let e = Entry::Svc { name: name.into(), mode: old.into() };
+        let added = self.record(&e)?;
         match run("sc.exe", &["config", name, "start=", mode]) {
             Ok(()) => Ok(true),
-            Err(e) => { soft(what, Err(e)); Ok(false) }
+            Err(err) => { if added { self.unrecord(&e)?; } soft(what, Err(err)); Ok(false) }
         }
     }
 
     pub(crate) fn set_svc(&self, name: &str, mode: &str) -> Result<(), String> {
         let k = svc_key(name);
         let old = svc_mode(reg_dword(&k, "Start"), reg_dword(&k, "DelayedAutostart")).ok_or(tf!("служба {name}: неизвестный тип запуска", "service {name}: unknown start type", ja: "サービス {name}: 開始の種類が不明です", pt: "serviço {name}: tipo de início desconhecido", zh: "服务 {name}：未知的启动类型", es: "servicio {name}: tipo de inicio desconocido", de: "Dienst {name}: unbekannter Starttyp", fr: "service {name} : type de démarrage inconnu", tr: "servis {name}: bilinemeyen başlangıç tipi", tw: "服務 {name}：未知的啟動類型"))?;
-        self.record(Entry::Svc { name: name.into(), mode: old.into() })?;
+        self.record(&Entry::Svc { name: name.into(), mode: old.into() })?;
         run("sc.exe", &["config", name, "start=", mode])
     }
 
