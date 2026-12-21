@@ -157,6 +157,7 @@ pub(crate) fn rollback() -> Result<String, String> {
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
     let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)()).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
+    let _ = pu_uninstall(); // a purge.exe from an upstream install: remove the exe, nothing to restore
     updater_sync(); // nothing left: the update task and the installer copy go too
     let warnings = WARN.lock().unwrap().join(" | ");
     let note = if warnings.is_empty() { "" } else {

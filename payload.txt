@@ -16,4 +16,3 @@ rust-shortcuts.exe = target/release/rust-shortcuts.exe
 rs-wallpaper.exe = target/release/rs-wallpaper.exe
 wintools.exe = target/release/wintools.exe
 debloat.exe = target/release/debloat.exe
-purge.exe = target/release/purge.exe
