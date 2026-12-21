@@ -919,28 +919,6 @@ unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
     }
     if h > sc(12) && reveal < 0.99 {
         let fade = (1.0 - reveal) * anim::smooth(12.0, 24.0, lh);
-        let (white, dim, accent) = (mix(bg, white, fade * hud_fade), mix(bg, dim, fade * hud_fade), mix(bg, accent, fade * hud_fade));
-        if hud_fade > 0.01 {
-            if let Some((glyph, line1, level, body, kind)) = last_hud.clone() {
-            // a change: its icon, then a level or a line of text
-            SelectObject(dc, fonts.glyph);
-            text(dc, glyph, RECT { left: sc(9), top: top_pad, right: sc(33), bottom: h }, white, DT_CENTER);
-            if level >= 0 {
-                let (x0, x1, th) = (sc(38), w - sc(48), sc(4).max(2));
-                let bar = RECT { left: x0, top: mid - th / 2, right: x1, bottom: mid - th / 2 + th };
-                round_fill(dc, bar, wash(0.2), th as f32);
-                if level > 0 {
-                    round_fill(dc, RECT { right: (x0 + ((x1 - x0) as f32 * hud_level.clamp(0.0, 100.0) / 100.0) as i32).max(x0 + th), ..bar }, white, th as f32);
-                }
-                SelectObject(dc, fonts.small);
-                text(dc, &format!("{}%", hud_level.round() as i32), RECT { left: w - sc(46), top: top_pad, right: w - sc(12), bottom: h }, dim, DT_RIGHT);
-            } else {
-                SelectObject(dc, fonts.semi);
-                let shown = if kind == Kind::Track && !body.is_empty() { format!("{line1} — {body}") } else { line1.clone() };
-                text(dc, &shown, RECT { left: sc(38), top: top_pad, right: w - sc(14), bottom: h }, white, DT_LEFT);
-            }
-            }
-        }
         let (white, dim, accent) = (mix(bg, white, fade * (1.0 - hud_fade)), mix(bg, dim, fade * (1.0 - hud_fade)), mix(bg, accent, fade * (1.0 - hud_fade)));
         if timer {
             SelectObject(dc, fonts.glyph);
@@ -965,6 +943,28 @@ unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
         } else {
             SelectObject(dc, fonts.semi);
             text(dc, &time, RECT { left: 0, top: top_pad, right: w, bottom: h }, white, DT_CENTER);
+        }
+        let (white, dim, accent) = (mix(bg, white, fade * hud_fade), mix(bg, dim, fade * hud_fade), mix(bg, accent, fade * hud_fade));
+        if hud_fade > 0.01 {
+            if let Some((glyph, line1, level, body, kind)) = last_hud.clone() {
+            // a change: its icon, then a level or a line of text
+            SelectObject(dc, fonts.glyph);
+            text(dc, glyph, RECT { left: sc(9), top: top_pad, right: sc(33), bottom: h }, white, DT_CENTER);
+            if level >= 0 {
+                let (x0, x1, th) = (sc(38), w - sc(48), sc(4).max(2));
+                let bar = RECT { left: x0, top: mid - th / 2, right: x1, bottom: mid - th / 2 + th };
+                round_fill(dc, bar, wash(0.2 * hud_fade), th as f32);
+                if level > 0 {
+                    round_fill(dc, RECT { right: (x0 + ((x1 - x0) as f32 * hud_level.clamp(0.0, 100.0) / 100.0) as i32).max(x0 + th), ..bar }, white, th as f32);
+                }
+                SelectObject(dc, fonts.small);
+                text(dc, &format!("{}%", hud_level.round() as i32), RECT { left: w - sc(46), top: top_pad, right: w - sc(12), bottom: h }, dim, DT_RIGHT);
+            } else {
+                SelectObject(dc, fonts.semi);
+                let shown = if kind == Kind::Track && !body.is_empty() { format!("{line1} — {body}") } else { line1.clone() };
+                text(dc, &shown, RECT { left: sc(38), top: top_pad, right: w - sc(14), bottom: h }, white, DT_LEFT);
+            }
+            }
         }
     }
 
@@ -1147,7 +1147,7 @@ unsafe fn button_at(x: i32, y: i32) -> Option<(RECT, Btn)> {
     if !has_controls(hh) {
         return None;
     }
-    buttons(w, hh, music_on() && media().is_some(), timer && timer_on(), DATE_W.get()).into_iter().find(|(r, _)| hit(r, x, y))
+    buttons(w, hh, music_on() && media().is_some(), timer && timer_on(), DATE_W.get()).into_iter().filter(|(_, b)| *b != Btn::Timer || timer_on()).find(|(r, _)| hit(r, x, y))
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
