@@ -82,12 +82,6 @@ fn shown_files(done: u64, total: u64) -> u64 {
     if total == 0 { done } else { (done + 1).min(total) }
 }
 
-/// The file number shown while a job runs: the file being worked on is the next one after those already finished, so
-/// a single file being copied reads "1 of 1" rather than "0 of 1". Never above the total.
-fn shown_files(done: u64, total: u64) -> u64 {
-    if total == 0 { done } else { (done + 1).min(total) }
-}
-
 /// The status line text while a job runs.
 pub fn status_text() -> Option<String> {
     let p = JOB.lock().unwrap().clone()?;
