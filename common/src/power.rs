@@ -8,7 +8,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
-    System::{Power::SetSuspendState, Threading::{GetCurrentProcess, OpenProcessToken}},
+    System::{Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS}, Threading::{GetCurrentProcess, OpenProcessToken}},
 };
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -106,5 +106,51 @@ mod tests {
         assert_eq!(Action::Restart.shutdown_args_for(false), Some(&["/r", "/t", "0"][..]));
         assert_eq!(Action::SignOut.shutdown_args_for(false), Some(&["/l"][..]));
         assert_eq!(Action::Sleep.shutdown_args_for(false), None);
+    }
+}
+
+/// AC / battery / Battery Saver right now, for the power guards (live wallpaper first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PowerState {
+    pub ac: bool,
+    pub saver: bool, // Windows Battery Saver is on (SystemStatusFlag, Windows 10+)
+    pub percent: Option<u8>,
+}
+
+pub fn power_state() -> Option<PowerState> {
+    let mut p: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    (unsafe { GetSystemPowerStatus(&mut p) } != 0).then(|| PowerState {
+        ac: p.ACLineStatus == 1,
+        saver: p.SystemStatusFlag != 0,
+        percent: (p.BatteryLifePercent <= 100).then_some(p.BatteryLifePercent),
+    })
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut std::ffi::c_void;
+    fn GetUserObjectInformationW(h: *mut std::ffi::c_void, index: i32, info: *mut std::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+    fn CloseDesktop(h: *mut std::ffi::c_void) -> i32;
+}
+
+/// The input desktop is not "Default": the lock screen (or a UAC prompt) has the screen,
+/// so nothing on the desktop is seen. A failed open counts as locked: pausing a wallpaper
+/// nobody sees is the safe side.
+pub fn session_locked() -> bool {
+    const UOI_NAME: i32 = 2;
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    unsafe {
+        let d = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if d.is_null() {
+            return true;
+        }
+        let mut name = [0u16; 64];
+        let ok = GetUserObjectInformationW(d, UOI_NAME, name.as_mut_ptr().cast(), (name.len() * 2) as u32, std::ptr::null_mut()) != 0;
+        CloseDesktop(d);
+        if !ok {
+            return true;
+        }
+        let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        !String::from_utf16_lossy(&name[..n]).eq_ignore_ascii_case("Default")
     }
 }

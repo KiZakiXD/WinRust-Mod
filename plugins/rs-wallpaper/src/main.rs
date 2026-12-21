@@ -68,8 +68,9 @@ fn host() -> Option<HWND> {
 }
 
 /// What hides the desktop: the screen of every maximized window (it stops above a bar, yet the wallpaper is all but gone)
-/// and the rectangle of a fullscreen window in front.
-fn covering() -> Vec<(i32, i32, i32, i32)> {
+/// and the rectangle of every other shown window. The shell's own windows do not count: the desktop
+/// (Progman, also rust-explorer's), WorkerW, the tray, the bar and the island sit over the wallpaper by design.
+fn covering_rects() -> Vec<(i32, i32, i32, i32)> {
     fn shown(w: HWND) -> bool {
         let mut cloaked = 0u32;
         unsafe {
@@ -77,13 +78,27 @@ fn covering() -> Vec<(i32, i32, i32, i32)> {
             IsWindowVisible(w) != 0 && IsIconic(w) == 0 && cloaked == 0
         }
     }
-    unsafe extern "system" fn maximized(w: HWND, out: LPARAM) -> i32 {
+    unsafe extern "system" fn one(w: HWND, out: LPARAM) -> i32 {
         unsafe {
-            if IsZoomed(w) != 0 && shown(w) {
+            if !shown(w) {
+                return 1;
+            }
+            let mut name = [0u16; 64];
+            let n = GetClassNameW(w, name.as_mut_ptr(), 64).max(0) as usize;
+            let class = String::from_utf16_lossy(&name[..n]);
+            if ["Progman", "WorkerW", "Shell_TrayWnd", "topbar", "topbar_island"].contains(&class.as_str()) {
+                return 1;
+            }
+            if IsZoomed(w) != 0 {
                 let mut mi: MONITORINFO = std::mem::zeroed();
                 mi.cbSize = size_of::<MONITORINFO>() as u32;
                 if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
                     let r = mi.rcMonitor;
+                    (*(out as *mut Vec<(i32, i32, i32, i32)>)).push((r.left, r.top, r.right, r.bottom));
+                }
+            } else {
+                let mut r: RECT = std::mem::zeroed();
+                if GetWindowRect(w, &mut r) != 0 && r.right - r.left >= 8 && r.bottom - r.top >= 8 {
                     (*(out as *mut Vec<(i32, i32, i32, i32)>)).push((r.left, r.top, r.right, r.bottom));
                 }
             }
@@ -91,23 +106,29 @@ fn covering() -> Vec<(i32, i32, i32, i32)> {
         }
     }
     let mut v: Vec<(i32, i32, i32, i32)> = vec![];
-    unsafe {
-        EnumWindows(Some(maximized), &mut v as *mut _ as LPARAM);
-        let w = GetForegroundWindow();
-        let mut name = [0u16; 64];
-        let n = GetClassNameW(w, name.as_mut_ptr(), 64).max(0) as usize;
-        // the desktop itself covers every screen
-        let desktop = ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&String::from_utf16_lossy(&name[..n]).as_str());
-        let mut r: RECT = std::mem::zeroed();
-        if !desktop && shown(w) && GetWindowRect(w, &mut r) != 0 {
-            v.push((r.left, r.top, r.right, r.bottom));
-        }
-    }
+    unsafe { EnumWindows(Some(one), &mut v as *mut _ as LPARAM) };
     v
 }
 
-fn covers(w: (i32, i32, i32, i32), d: (i32, i32, i32, i32)) -> bool {
-    w.0 <= d.0 && w.1 <= d.1 && w.2 >= d.2 && w.3 >= d.3
+/// How much of display `d` the rectangles hide, percent, by sampling a 24x14 grid of cell
+/// centres: overlaps count once, which a plain area sum would not. Pure, so it has tests.
+fn coverage_pct(rects: &[(i32, i32, i32, i32)], d: (i32, i32, i32, i32)) -> u32 {
+    let (cols, rows) = (24i64, 14i64);
+    let (w, h) = ((d.2 - d.0) as i64, (d.3 - d.1) as i64);
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    let mut hit = 0i64;
+    for cy in 0..rows {
+        for cx in 0..cols {
+            let x = d.0 as i64 + (2 * cx + 1) * w / (2 * cols);
+            let y = d.1 as i64 + (2 * cy + 1) * h / (2 * rows);
+            if rects.iter().any(|r| x >= r.0 as i64 && x < r.2 as i64 && y >= r.1 as i64 && y < r.3 as i64) {
+                hit += 1;
+            }
+        }
+    }
+    (hit * 100 / (cols * rows)) as u32
 }
 
 struct Surface {
@@ -153,9 +174,11 @@ impl Surface {
     }
 
     /// `sound`: the same video on two displays must be heard once.
-    fn apply(&self, live: &Live, sound: bool) {
+    /// `on_dc`: the speed is capped at 100% on battery (Live::battery >= 1): 200% is 2x decode.
+    fn apply(&self, live: &Live, sound: bool, on_dc: bool) {
         let e = &self.engine;
-        let rate = live.speed as f64 / 100.0;
+        let speed = if on_dc && live.battery >= 1 { live.speed.min(100) } else { live.speed };
+        let rate = speed as f64 / 100.0;
         unsafe {
             let _ = e.SetMuted(!sound || live.volume == 0);
             let _ = e.SetVolume(live.volume as f64 / 100.0);
@@ -182,6 +205,15 @@ impl Surface {
                 let _ = if on { self.engine.Pause() } else { self.engine.Play() };
             }
         }
+    }
+
+    fn native_height(&self) -> Option<u32> {
+        let (mut vw, mut vh) = (0u32, 0u32);
+        unsafe { self.engine.GetNativeVideoSize(Some(&mut vw), Some(&mut vh)).ok().map(|_| vh).filter(|&h| h > 0) }
+    }
+
+    fn is_paused(&self) -> bool {
+        unsafe { self.engine.IsPaused().as_bool() }
     }
 }
 
@@ -221,9 +253,9 @@ fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> bool {
     changed
 }
 
-fn apply_all(surfaces: &[Surface], live: &Live) {
+fn apply_all(surfaces: &[Surface], live: &Live, on_dc: bool) {
     for (i, s) in surfaces.iter().enumerate() {
-        s.apply(live, !surfaces[..i].iter().any(|o| o.video == s.video));
+        s.apply(live, !surfaces[..i].iter().any(|o| o.video == s.video), on_dc);
     }
 }
 
@@ -243,7 +275,9 @@ fn main() -> windows_core::Result<()> {
 
         let mut surfaces = vec![];
         let (mut live, mut stamp) = (Live::load(), modified());
-        SetTimer(null_mut(), 0, 500, None);
+        let mut timer = SetTimer(null_mut(), 0, 1000, None);
+        let mut last_sync: Option<std::time::Instant> = None;
+        let mut was_ac: Option<bool> = None;
         let mut m: MSG = std::mem::zeroed();
         // one pass before the first tick
         PostThreadMessageW(GetCurrentThreadId(), WM_TIMER, 0, 0);
@@ -258,16 +292,41 @@ fn main() -> windows_core::Result<()> {
                     if !live.active() {
                         break;
                     }
-                    if sync(&mut surfaces, &live) || edited {
-                        apply_all(&surfaces, &live);
+                    let power = winrust_common::power::power_state();
+                    let on_dc = power.is_some_and(|p| !p.ac);
+                    let ac_changed = was_ac.replace(!on_dc) != Some(!on_dc);
+                    // displays and dead surfaces change rarely: enumerating them every tick was
+                    // most of the tick's work. A plugged-in display gets its wallpaper within 4 s.
+                    if edited || last_sync.is_none_or(|t: std::time::Instant| t.elapsed() >= std::time::Duration::from_secs(4)) {
+                        last_sync = Some(std::time::Instant::now());
+                        if sync(&mut surfaces, &live) || edited || ac_changed {
+                            apply_all(&surfaces, &live, on_dc);
+                        }
+                    } else if ac_changed {
+                        apply_all(&surfaces, &live, on_dc); // the speed cap follows the charger
                     }
-                    let front = covering();
+                    // cheap checks first; the window enumeration only runs if the answer is not
+                    // already "pause". Lock pauses unconditionally: nobody sees the desktop.
+                    let locked = winrust_common::power::session_locked();
+                    let saver = live.battery >= 1 && power.is_some_and(|p| p.saver);
+                    let dc = live.battery >= 2 && on_dc;
                     let game = winrust_common::eco::game_on();
+                    let rects = if locked || saver || dc || (live.pause && game) { vec![] } else { covering_rects() };
                     for s in &surfaces {
-                        s.pause(live.pause && (game || front.iter().any(|&w| covers(w, s.display.rect))));
+                        let oversize = on_dc && live.max_height_dc > 0 && s.native_height().is_some_and(|h| h > live.max_height_dc);
+                        let hidden = live.pause && (game || coverage_pct(&rects, s.display.rect) >= 90);
+                        s.pause(locked || saver || dc || oversize || hidden);
                     }
+                    // 1 look a second while it plays, one per 2 s while everything is paused:
+                    // a covered desktop must not keep the package awake for a frozen frame
+                    let ms = if !surfaces.is_empty() && surfaces.iter().all(|s| s.is_paused()) { 2000 } else { 1000 };
+                    KillTimer(null_mut(), timer);
+                    timer = SetTimer(null_mut(), 0, ms, None);
                 }
-                WM_LOADED if m.hwnd.is_null() => apply_all(&surfaces, &live),
+                WM_LOADED if m.hwnd.is_null() => {
+                    let on_dc = winrust_common::power::power_state().is_some_and(|p| !p.ac);
+                    apply_all(&surfaces, &live, on_dc);
+                }
                 _ => {
                     TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -283,11 +342,15 @@ fn main() -> windows_core::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_a_window_over_the_whole_display_pauses_it() {
+    fn ninety_percent_covered_pauses() {
         let screen = (0, 0, 1920, 1080);
-        assert!(super::covers((0, 0, 1920, 1080), screen));
-        assert!(super::covers((-8, -8, 1928, 1088), screen));
-        assert!(!super::covers((0, 0, 1920, 1032), screen)); // short of the screen: maximized windows count by their screen (see covering)
-        assert!(!super::covers((1920, 0, 3840, 1080), screen));
+        assert_eq!(super::coverage_pct(&[(0, 0, 1920, 1080)], screen), 100);
+        assert_eq!(super::coverage_pct(&[(1920, 0, 3840, 1080)], screen), 0);
+        // two tiles side by side, together 95% of the height: over the line
+        assert!(super::coverage_pct(&[(0, 0, 960, 1026), (960, 0, 1920, 1026)], screen) >= 90);
+        // one half-screen window: the wallpaper is half seen, keep playing
+        assert!(super::coverage_pct(&[(0, 0, 960, 1080)], screen) < 90);
+        // overlapping windows count once
+        assert_eq!(super::coverage_pct(&[(0, 0, 960, 1080), (0, 0, 960, 1080)], screen), super::coverage_pct(&[(0, 0, 960, 1080)], screen));
     }
 }

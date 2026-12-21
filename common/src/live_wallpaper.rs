@@ -7,6 +7,8 @@ pub struct Live {
     pub speed: u32,  // percent
     pub fit: bool,   // the whole picture with bars, else it fills the screen and is cropped
     pub pause: bool, // stop while a fullscreen window or a game covers the screen
+    pub battery: u32, // 0: ignore power; 1: pause on Battery Saver, speed capped at 100% on battery; 2: pause on battery
+    pub max_height_dc: u32, // on battery, a video taller than this (native px) pauses instead of decoding; 0: no cap
     /// The video of every display without its own one ("" = none).
     pub video: String,
     /// (monitor key, video) of the displays with their own.
@@ -15,7 +17,7 @@ pub struct Live {
 
 impl Default for Live {
     fn default() -> Self {
-        Live { volume: 0, speed: 100, fit: false, pause: true, video: String::new(), per: vec![] }
+        Live { volume: 0, speed: 100, fit: false, pause: true, battery: 1, max_height_dc: 0, video: String::new(), per: vec![] }
     }
 }
 
@@ -28,6 +30,8 @@ impl Live {
                 "speed" => l.speed = v.parse().map_or(l.speed, |n: u32| n.clamp(25, 200)),
                 "fit" => l.fit = v == "1",
                 "pause" => l.pause = v == "1",
+                "battery" => l.battery = v.parse().map_or(l.battery, |n: u32| n.min(2)),
+                "max_height_dc" => l.max_height_dc = v.parse().unwrap_or(l.max_height_dc),
                 "video" => l.video = v.into(),
                 // a device path holds no tab
                 "monitor" => l.per.extend(v.split_once('\t').map(|(m, p)| (m.into(), p.into()))),
@@ -39,7 +43,7 @@ impl Live {
 
     pub fn text(&self) -> String {
         let per: String = self.per.iter().map(|(m, v)| format!("monitor={m}\t{v}\n")).collect();
-        format!("volume={}\nspeed={}\nfit={}\npause={}\nvideo={}\n{per}", self.volume, self.speed, self.fit as u8, self.pause as u8, self.video)
+        format!("volume={}\nspeed={}\nfit={}\npause={}\nbattery={}\nmax_height_dc={}\nvideo={}\n{per}", self.volume, self.speed, self.fit as u8, self.pause as u8, self.battery, self.max_height_dc, self.video)
     }
 
     /// The video for the display `monitor`, if it has one.
@@ -73,7 +77,7 @@ impl Live {
     pub fn save(&self) -> std::io::Result<()> {
         let f = file().ok_or(std::io::ErrorKind::NotFound)?;
         std::fs::create_dir_all(f.parent().unwrap_or(&f))?;
-        // the player reads it twice a second: never a half-written one
+        // the player reads it every second or two: never a half-written one
         let tmp = f.with_extension("tmp");
         std::fs::write(&tmp, self.text())?;
         std::fs::rename(tmp, f)
@@ -143,6 +147,8 @@ mod tests {
         l.set_video(None, "");
         assert!(!l.active() && l.video_for(r"\\?\DISPLAY#A").is_none());
         assert_eq!(Live::parse("volume=900\nspeed=x\n"), Live { volume: 100, ..Live::default() });
+        assert_eq!(Live::parse("video=C:\\a.mp4\n").battery, 1, "an old config gets the saver guard");
+        assert_eq!(Live::parse("battery=9\nmax_height_dc=x\n"), Live { battery: 2, ..Live::default() });
     }
 
     #[test]
