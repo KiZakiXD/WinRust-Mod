@@ -474,7 +474,10 @@ fn io_threads(from: &[PathBuf], to: Option<&Path>) -> usize {
 const BIG: u64 = 256 << 20;
 
 /// CopyFileExW; big files without the cache (faster for them, and they do not push everything else out of memory).
-fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result<()> {
+/// Only on separate SSDs (`unbuffered`): on a spinning disk unbuffered I/O makes the head seek between the small
+/// alternating reads of the source and writes of the copy, cutting a same-disk copy to ~58 MB/s where the cached
+/// copy reaches ~120 MB/s (and a read-a-big-block-then-write-it loop ~140 MB/s).
+fn copy_file(src: &Path, dst: &Path, size: u64, unbuffered: bool, p: &Progress) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, CopyFileExW};
     unsafe extern "system" fn cb(_total: i64, done: i64, _st: i64, _sd: i64, _id: u32, _r: u32, _s: *mut core::ffi::c_void, _d: *mut core::ffi::c_void, data: *const core::ffi::c_void) -> u32 {
         let (prog, last) = unsafe { &mut *(data as *mut (&Progress, u64)) };
@@ -489,11 +492,12 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
         if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     };
     let mut state: (&Progress, u64) = (p, 0);
-    let mut result = run(COPY_FILE_FAIL_IF_EXISTS | if size >= BIG { COPY_FILE_NO_BUFFERING } else { 0 }, &mut state);
+    let raw = unbuffered && size >= BIG;
+    let mut result = run(COPY_FILE_FAIL_IF_EXISTS | if raw { COPY_FILE_NO_BUFFERING } else { 0 }, &mut state);
     // Unbuffered CopyFileEx is not supported by every file system or removable reader (exFAT SD cards report an OS
     // error): retry the same file with the system cache (#1015). Never retry when the destination exists
     // (ERROR_FILE_EXISTS 80 or ERROR_ALREADY_EXISTS 183): removing it would delete someone else's file.
-    if size >= BIG && result.as_ref().is_err_and(|e| !matches!(e.raw_os_error(), Some(80 | 183)) && !p.cancelled()) {
+    if raw && result.as_ref().is_err_and(|e| !matches!(e.raw_os_error(), Some(80 | 183)) && !p.cancelled()) {
         p.bytes.fetch_sub(state.1, Relaxed); // the first attempt's callback progress is counted again below
         let _ = fs::remove_file(dst); // no half file from the failed unbuffered attempt
         state = (p, 0);
@@ -653,6 +657,7 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
     files.sort_by_key(|(_, e)| std::cmp::Reverse(e.2)); // big ones first: the small ones fill the gaps at the end
     let copied_stamps: Mutex<Vec<Option<(u64, Option<std::time::SystemTime>)>>> = Mutex::new(vec![None; entries.len()]);
     let threads = io_threads(from, Some(to));
+    let separate_ssds = threads == 8; // io_threads gives 8 only when both ends are different SSDs
     let next = AtomicU64::new(0);
     let errors: Mutex<Vec<String>> = Mutex::new(vec![]);
     std::thread::scope(|s| {
@@ -665,7 +670,7 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
                     p.set_current(&e.1);
                     let dst = to.join(&e.1);
                     let stamp = if then_delete { file_stamp(&e.0) } else { None };
-                    match copy_file(&e.0, &dst, e.2.unwrap(), p) {
+                    match copy_file(&e.0, &dst, e.2.unwrap(), separate_ssds, p) {
                         Ok(()) => {
                             mutated.store(true, Relaxed);
                             if then_delete {
@@ -1063,7 +1068,7 @@ mod tests {
         fs::write(&src, b"new").unwrap();
         fs::write(&dst, b"old").unwrap();
         let p = Progress::new(String::new());
-        assert!(copy_file(&src, &dst, BIG, &p).is_err());
+        assert!(copy_file(&src, &dst, BIG, true, &p).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"old", "the existing destination must stay untouched");
         let _ = fs::remove_dir_all(&d);
     }
