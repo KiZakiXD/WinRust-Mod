@@ -158,6 +158,9 @@ struct State {
     content: u8, // 0 small, 1 note, 2 expanded: the layer the fade is heading to
     note_app: String,
     note_body: String,
+    pending: u8,
+    hud_fade: f32,
+    last_hud: Option<(&'static str, String, i32, String, Kind)>,
 }
 
 thread_local! {
@@ -165,7 +168,7 @@ thread_local! {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, block: false, enter: 0, left: 0, pt: (0, 0), moved: 0,
         hot: None, hud: None, track: String::new(), phase: 0.0, shown: false, through: true, dirty: false, last_frame: 0, last_draw: 0,
         last_poll: 0, last_watch: 0, last_top: 0, burst: 0, timer_end: 0, vol: None, out: String::new(), ac: None, bright: None,
-        no_lcd: false, last_bright: 0, hud_level: 0.0, hot_t: 0.0, bat_pct: -1, wifi: None, tw: 0.0, th: 0.0, reveal: 0.0, content: 0, note_app: String::new(), note_body: String::new(),
+        no_lcd: false, last_bright: 0, hud_level: 0.0, hot_t: 0.0, bat_pct: -1, wifi: None, tw: 0.0, th: 0.0, reveal: 0.0, content: 0, note_app: String::new(), note_body: String::new(), pending: 0, hud_fade: 0.0, last_hud: None,
     }) };
 }
 thread_local! {
@@ -181,6 +184,7 @@ impl State {
         if !hud_wins(kind, cur) { return; }
         if level >= 0 && self.hud.as_ref().is_none_or(|h| h.level < 0) { self.hud_level = level as f32; }
         if kind == Kind::Note { (self.note_app, self.note_body) = (text.clone(), body.clone()); }
+        self.last_hud = Some((glyph, text.clone(), level, body.clone(), kind));
         self.hud = Some(Hud { glyph, text, body, level, until: now() + ms, dur: ms, kind });
         self.dirty = true;
     }
@@ -637,7 +641,16 @@ unsafe fn step(fs: bool) -> bool {
         let (tw, th) = dims_hud(size, wide, m.is_some() && music_on(), hud_dims);
         (s.tw, s.th) = (tw, th);
         let want = if size == Size::Expanded { 2 } else if s.hud.as_ref().is_some_and(|h| h.kind == Kind::Note) { 1 } else { 0 };
-        if want != 0 || s.reveal < 0.02 { s.content = want; } // the old layer stays while it fades out
+        // swapping one big layer for another fades the old one out first, then the new one in:
+        // note -> player and back never swap at full opacity
+        if want == s.content {
+            s.pending = want;
+        } else if s.content == 0 || s.reveal < 0.02 || anim_off() {
+            s.content = want;
+            s.pending = want;
+        } else {
+            s.pending = want;
+        }
         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
         let dt_real = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
         let dt = dt_real * speed();
@@ -656,9 +669,13 @@ unsafe fn step(fs: bool) -> bool {
         }
         // content fade is its own state, eased on real time both ways: collapse and interrupts
         // crossfade exactly like expand, and an expired note fades out as itself
-        let reveal_to = if want == 0 { 0.0 } else { 1.0 };
+        let reveal_to = if s.pending == s.content && want != 0 { 1.0 } else { 0.0 };
         s.reveal = if anim_off() { reveal_to } else { s.reveal + (reveal_to - s.reveal) * (1.0 - (-dt_real / 0.09).exp()) };
         if (s.reveal - reveal_to).abs() < 0.02 { s.reveal = reveal_to; }
+        if s.reveal == 0.0 && s.pending != s.content { s.content = s.pending; }
+        let hud_to = if s.hud.as_ref().is_some_and(|h| h.kind != Kind::Note) { 1.0 } else { 0.0 };
+        s.hud_fade = if anim_off() { hud_to } else { s.hud_fade + (hud_to - s.hud_fade) * (1.0 - (-dt_real / 0.09).exp()) };
+        if (s.hud_fade - hud_to).abs() < 0.02 { s.hud_fade = hud_to; }
         let hot_to = if s.hot.is_some() { 1.0 } else { 0.0 };
         s.hot_t = if anim_off() { hot_to } else { s.hot_t + (hot_to - s.hot_t) * (1.0 - (-dt_real / 0.07).exp()) };
         if (s.hot_t - hot_to).abs() < 0.02 { s.hot_t = hot_to; }
@@ -682,7 +699,7 @@ unsafe fn step(fs: bool) -> bool {
         // the equalizer moves in the clock pill while music plays; an open island is drawn while the pointer is on it anyway
         let eq_live = playing && music_on() && eq_ms() > 0 && !anim_off() && s.alpha > 0.0 && matches!(size, Size::Compact | Size::Expanded);
         let level_live = s.hud.as_ref().is_some_and(|h| h.level >= 0 && (s.hud_level - h.level as f32).abs() > 0.5) && !anim_off();
-        let animating = !settled || eq_live || level_live || (s.hot_t > 0.0 && s.hot_t < 1.0) || (s.reveal > 0.0 && s.reveal < 1.0);
+        let animating = !settled || eq_live || level_live || (s.hot_t > 0.0 && s.hot_t < 1.0) || (s.reveal > 0.0 && s.reveal < 1.0) || (s.hud_fade > 0.0 && s.hud_fade < 1.0);
         // at rest the clock and the countdown are drawn once a second; the line never changes (drawn again now and
         // then all the same: the colours or the screen's scale may have)
         let every = if matches!(size, Size::Nub | Size::Hidden) { 10_000 } else { 1000 };
@@ -716,8 +733,7 @@ fn next_reminder() -> Option<String> {
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
 unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
     let m = if music_on() { m_in } else { None };
-    let (lw, lh, alpha, phase, hot, timer_end, hud_level, hot_t, open, reveal, content, note_app, note_body) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end, s.hud_level, s.hot_t, s.hover || s.pinned, s.reveal, s.content, s.note_app.clone(), s.note_body.clone()));
-    let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.glyph, h.text.clone(), h.level, h.body.clone(), h.kind)));
+    let (lw, lh, alpha, phase, hot, timer_end, hud_level, hot_t, open, reveal, content, note_app, note_body, hud_fade, last_hud) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end, s.hud_level, s.hot_t, s.hover || s.pinned, s.reveal, s.content, s.note_app.clone(), s.note_body.clone(), s.hud_fade, s.last_hud.clone()));
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
     let sx = crate::barmon::left() + (crate::barmon::width() - w) / 2;
     let sy = top_y();
@@ -803,7 +819,7 @@ unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
             Some(Btn::Output) => Some(OUTPUT_NAME.with_borrow(|n| if n.is_empty() { t!("Устройство звука", "Sound output").to_string() } else { n.clone() })),
             Some(Btn::Shot) => Some(t!("Снимок экрана", "Screenshot").to_string()),
             Some(Btn::Timer) if timer => Some(t!("+5 мин, правый клик — стоп", "+5 min, right click stops").to_string()),
-            Some(Btn::Timer) => Some(t!("Таймер: 5 мин", "Timer: 5 min").to_string()),
+            Some(Btn::Timer) if timer_on() => Some(t!("Таймер: 5 мин", "Timer: 5 min").to_string()),
             _ => None,
         };
         match m {
@@ -863,6 +879,7 @@ unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
                 SelectObject(dc, fonts.glyph);
                 match b {
                     Btn::Date => {} // drawn with the date line above
+                    Btn::Timer if !timer_on() => {} // function off: no button at all
                     Btn::Seek => {
                         let Some(m) = m.filter(|m| m.len > 0) else { continue };
                         let (cy, th) = ((r.top + r.bottom) / 2, sc(if is_hot { 5 } else { 3 }).max(2));
@@ -904,8 +921,9 @@ unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
     }
     if h > sc(12) && reveal < 0.99 {
         let fade = (1.0 - reveal) * anim::smooth(12.0, 24.0, lh);
-        let (white, dim, accent) = (mix(bg, white, fade), mix(bg, dim, fade), mix(bg, accent, fade));
-        if let Some((glyph, line1, level, body, kind)) = hud.clone() {
+        let (white, dim, accent) = (mix(bg, white, fade * hud_fade), mix(bg, dim, fade * hud_fade), mix(bg, accent, fade * hud_fade));
+        if hud_fade > 0.01 {
+            if let Some((glyph, line1, level, body, kind)) = last_hud.clone() {
             // a change: its icon, then a level or a line of text
             SelectObject(dc, fonts.glyph);
             text(dc, glyph, RECT { left: sc(9), top: top_pad, right: sc(33), bottom: h }, white, DT_CENTER);
@@ -923,7 +941,10 @@ unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
                 let shown = if kind == Kind::Track && !body.is_empty() { format!("{line1} — {body}") } else { line1.clone() };
                 text(dc, &shown, RECT { left: sc(38), top: top_pad, right: w - sc(14), bottom: h }, white, DT_LEFT);
             }
-        } else if timer {
+            }
+        }
+        let (white, dim, accent) = (mix(bg, white, fade * (1.0 - hud_fade)), mix(bg, dim, fade * (1.0 - hud_fade)), mix(bg, accent, fade * (1.0 - hud_fade)));
+        if timer {
             SelectObject(dc, fonts.glyph);
             text(dc, G_TIMER, RECT { left: sc(8), top: top_pad, right: sc(32), bottom: h }, accent, DT_CENTER);
             SelectObject(dc, fonts.semi);
@@ -1321,7 +1342,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_RBUTTONUP => {
             ST.with_borrow_mut(|s| {
-                if s.hot == Some(Btn::Timer) && s.timer_end != 0 {
+                if timer_on() && s.hot == Some(Btn::Timer) && s.timer_end != 0 {
                     s.timer_end = 0; // on the running timer: stop it
                 } else {
                     (s.hover, s.pinned, s.block) = (false, false, true); // anywhere else: close
