@@ -649,7 +649,8 @@ pub(super) fn can_calc_folder_sizes(dir: &Path) -> bool {
 /// Shortcut: walks with FindFirstFileEx (no MFT, no cache); a spinning HDD is skipped so walking folders does
 /// not saturate mechanical disks with recursive seeks.
 pub(super) fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
-    if names.is_empty() || !can_calc_folder_sizes(&dir) { return; }
+    // a running copy or delete job is using the disks: do not add folder-size walks on top of it
+    if names.is_empty() || !can_calc_folder_sizes(&dir) || jobs::busy() { return; }
     type Tx = std::sync::mpsc::Sender<Job>;
     static DIRSIZE_TX: std::sync::OnceLock<Tx> = std::sync::OnceLock::new();
     let tx = DIRSIZE_TX.get_or_init(|| {
