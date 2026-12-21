@@ -474,26 +474,79 @@ fn rollback_tops(tops: &[(PathBuf, PathBuf)]) {
 }
 
 /// Removes the sources of a cross-volume move whose copy phase finished, one top-level item at a time.
-/// Cancel (and Pause) are checked before each top-level item, so a move with several items stops at the next item
-/// boundary; a single item's `remove_dir_all` still runs to completion because Windows gives no portable way to stop
-/// it halfway. On cancel the items already removed from the source stay moved at the destination (and are returned
-/// as undoable), while the remaining items stay at their source and the copies made for them at the destination are
-/// removed again, so nothing stays duplicated.
-fn finish_move(tops: &[(PathBuf, PathBuf)], p: &Progress) -> Result<Copied, String> {
+/// Only files whose size and modification time still match what was copied are deleted; walked folders are removed
+/// deepest-first with `remove_dir` so files added or modified after the walk stay intact in the source.
+/// Cancel (and Pause) are checked before each top-level item: items already removed from the source stay moved at
+/// the destination (and are returned as undoable), while the remaining items stay at their source and the copies
+/// made for them at the destination are removed again, so nothing stays duplicated.
+struct CopiedTop {
+    src: PathBuf,
+    dst: PathBuf,
+    files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    dirs: Vec<PathBuf>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+fn finish_move(tops: &[CopiedTop], p: &Progress) -> Result<Copied, String> {
     finish_move_with(tops, p, || p.wait())
 }
 
-fn finish_move_with(tops: &[(PathBuf, PathBuf)], p: &Progress, mut wait: impl FnMut() -> bool) -> Result<Copied, String> {
+fn finish_move_with(tops: &[CopiedTop], p: &Progress, mut wait: impl FnMut() -> bool) -> Result<Copied, String> {
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (i, (src, dst)) in tops.iter().enumerate() {
+    let mut left_sources: Vec<String> = Vec::new();
+    for (i, top) in tops.iter().enumerate() {
         if !wait() {
-            rollback_tops(&tops[i..]);
+            let rest: Vec<(PathBuf, PathBuf)> = tops[i..].iter().map(|t| (t.src.clone(), t.dst.clone())).collect();
+            rollback_tops(&rest);
             return Ok(if moved.is_empty() { Copied::Cancelled } else { Copied::PartiallyMoved(moved) });
         }
-        p.set_current(src);
-        let r = if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) { fs::remove_dir_all(src) } else { fs::remove_file(src) };
-        r.map_err(|e| tf!("Скопировано, но не удалось удалить {}: {}", "Copied, but {} could not be removed: {}", ja: "コピーしましたが、{} を削除できませんでした: {}", pt: "Copiado, mas não foi possível remover {}: {}", zh: "已复制，但无法删除 {}：{}", es: "Copiado, pero no se pudo eliminar {}: {}", de: "Kopiert, aber {} konnte nicht entfernt werden: {}", fr: "Copié, mais impossible de supprimer {} : {}", tr: "Kopyalandı, ancak {} kaldırılamadı: {}", tw: "已複製，但無法刪除 {}：{}", src.display(), e))?;
-        moved.push((src.clone(), dst.clone()));
+        p.set_current(&top.src);
+        let mut left_in_top = false;
+        for (file, len, modified) in &top.files {
+            match fs::symlink_metadata(file) {
+                Ok(m) if m.len() == *len && m.modified().ok() == *modified => {
+                    fs::remove_file(file).map_err(|e| tf!("Скопировано, но не удалось удалить {}: {}", "Copied, but {} could not be removed: {}", ja: "コピーしましたが、{} を削除できませんでした: {}", pt: "Copiado, mas não foi possível remover {}: {}", zh: "已复制，但无法删除 {}：{}", es: "Copiado, pero no se pudo eliminar {}: {}", de: "Kopiert, aber {} konnte nicht entfernt werden: {}", fr: "Copié, mais impossible de supprimer {} : {}", tr: "Kopyalandı, ancak {} kaldırılamadı: {}", tw: "已複製，但無法刪除 {}：{}", file.display(), e))?;
+                }
+                Ok(_) => {
+                    left_in_top = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(tf!("Скопировано, но не удалось удалить {}: {}", "Copied, but {} could not be removed: {}", ja: "コピーしましたが、{} を削除できませんでした: {}", pt: "Copiado, mas não foi possível remover {}: {}", zh: "已复制，但无法删除 {}：{}", es: "Copiado, pero no se pudo eliminar {}: {}", de: "Kopiert, aber {} konnte nicht entfernt werden: {}", fr: "Copié, mais impossible de supprimer {} : {}", tr: "Kopyalandı, ancak {} kaldırılamadı: {}", tw: "已複製，但無法刪除 {}：{}", file.display(), e)),
+            }
+        }
+        for dir in top.dirs.iter().rev() {
+            match fs::remove_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.raw_os_error() == Some(145) => {
+                    left_in_top = true;
+                }
+                Err(e) => return Err(tf!("Скопировано, но не удалось удалить {}: {}", "Copied, but {} could not be removed: {}", ja: "コピーしましたが、{} を削除できませんでした: {}", pt: "Copiado, mas não foi possível remover {}: {}", zh: "已复制，但无法删除 {}：{}", es: "Copiado, pero no se pudo eliminar {}: {}", de: "Kopiert, aber {} konnte nicht entfernt werden: {}", fr: "Copié, mais impossible de supprimer {} : {}", tr: "Kopyalandı, ancak {} kaldırılamadı: {}", tw: "已複製，但無法刪除 {}：{}", dir.display(), e)),
+            }
+        }
+        if left_in_top {
+            left_sources.push(top.src.display().to_string());
+        } else {
+            moved.push((top.src.clone(), top.dst.clone()));
+        }
+    }
+    if !left_sources.is_empty() {
+        return Err(tf!(
+            "Скопировано, но новые или изменённые файлы оставлены в источнике: {}",
+            "Copied, but new or modified items were left in the source: {}",
+            ja: "コピーしましたが、新しい項目または変更された項目がコピー元に残っています: {}",
+            pt: "Copiado, mas itens novos ou modificados foram mantidos na origem: {}",
+            zh: "已复制，但源位置保留了新建或修改的项目：{}",
+            es: "Copiado, pero quedaron elementos nuevos o modificados en el origen: {}",
+            de: "Kopiert, aber neue oder geänderte Elemente wurden in der Quelle belassen: {}",
+            fr: "Copié, mais des éléments nouveaux ou modifiés ont été laissés dans la source : {}",
+            tr: "Kopyalandı, ancak yeni veya değiştirilmiş öğeler kaynakta bırakıldı: {}",
+            tw: "已複製，但來源保留了新增或修改的項目：{}",
+            left_sources.join(", ")
+        ));
     }
     Ok(Copied::Done(moved))
 }
@@ -503,13 +556,16 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
     let result = (|| -> Result<Copied, String> {
     let mut entries = vec![];
     let mut tops = Vec::new();
+    let mut top_ranges = Vec::new();
     let mut taken = std::collections::HashSet::new();
     for src in from {
         if !p.wait() { return Ok(Copied::Cancelled); }
         let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
         let top = free_name_beside(to, &name, src.is_dir(), &mut taken);
+        let start = entries.len();
         tops.push((src.clone(), top.clone()));
         walk_in(src, PathBuf::from(top.file_name().unwrap()), &mut entries, Some(&p.cancel)).map_err(|e| format!("{}: {e}", src.display()))?;
+        top_ranges.push((start, entries.len()));
         if !p.wait() { return Ok(Copied::Cancelled); }
     }
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
@@ -524,8 +580,9 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
             mutated.store(true, Relaxed);
         }
     }
-    let mut files: Vec<&Entry> = entries.iter().filter(|e| e.2.is_some()).collect();
-    files.sort_by_key(|e| std::cmp::Reverse(e.2)); // big ones first: the small ones fill the gaps at the end
+    let mut files: Vec<(usize, &Entry)> = entries.iter().enumerate().filter(|(_, e)| e.2.is_some()).collect();
+    files.sort_by_key(|(_, e)| std::cmp::Reverse(e.2)); // big ones first: the small ones fill the gaps at the end
+    let copied_stamps: Mutex<Vec<Option<(u64, Option<std::time::SystemTime>)>>> = Mutex::new(vec![None; entries.len()]);
     let threads = if seek_penalty(&from[0]) || seek_penalty(to) { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8) };
     let next = AtomicU64::new(0);
     let errors: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -533,13 +590,17 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
         for _ in 0..threads {
             s.spawn(|| {
                 while p.wait() {
-                    let Some(e) = files.get(next.fetch_add(1, Relaxed) as usize) else { break; };
+                    let Some(&(entry_idx, e)) = files.get(next.fetch_add(1, Relaxed) as usize) else { break; };
                     if !p.wait() { break; }
                     p.set_current(&e.1);
                     let dst = to.join(&e.1);
+                    let stamp = if then_delete { file_stamp(&e.0) } else { None };
                     match copy_file(&e.0, &dst, e.2.unwrap(), p) {
                         Ok(()) => {
                             mutated.store(true, Relaxed);
+                            if then_delete {
+                                copied_stamps.lock().unwrap()[entry_idx] = stamp;
+                            }
                             _ = p.files.fetch_add(1, Relaxed);
                         }
                         Err(_) if p.cancelled() => {
@@ -572,7 +633,26 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
         if let Some(l) = entries.iter().filter(|e| e.2.is_none()).find_map(|e| folder_link_in(&e.0)).or_else(|| from.iter().find(|s| is_folder_link(s)).cloned()) {
             return Err(tf!("Скопировано, но ссылки на папки не переносятся: {}", "Copied, but folder links are not moved: {}", ja: "コピーしましたが、フォルダー リンクは移動されません: {}", pt: "Copiado, mas links de pasta não são movidos: {}", zh: "已复制，但文件夹链接不会移动：{}", es: "Copiado, pero los vínculos a carpetas no se mueven: {}", de: "Kopiert, aber Ordnerverknüpfungen werden nicht verschoben: {}", fr: "Copié, mais les liens de dossier ne sont pas déplacés : {}", tr: "Kopyalandı, ancak klasör bağlantıları taşınmaz: {}", tw: "已複製，但資料夾連結不會移動：{}", l.display()) + t!("\nИз источника ничего не удалено.", "\nNothing was deleted from the source.", ja: "\nコピー元からは何も削除されていません。", pt: "\nNada foi excluído da origem.", zh: "\n源位置未删除任何内容。", es: "\nNo se eliminó nada del origen.", de: "\nAus der Quelle wurde nichts gelöscht.", fr: "\nRien n’a été supprimé de la source.", tr: "\nKaynaktan hiçbir şey silinmedi.", tw: "\n來源未刪除任何項目。"));
         }
-        return finish_move(&tops, p);
+        let stamps = copied_stamps.into_inner().unwrap();
+        let copied_tops: Vec<CopiedTop> = tops
+            .iter()
+            .zip(top_ranges.iter())
+            .map(|((src, dst), &(start, end))| {
+                let mut t_files = Vec::new();
+                let mut t_dirs = Vec::new();
+                for (idx, entry) in entries.iter().enumerate().take(end).skip(start) {
+                    if entry.2.is_some() {
+                        if let Some((len, mtime)) = stamps[idx].or_else(|| file_stamp(&entry.0)) {
+                            t_files.push((entry.0.clone(), len, mtime));
+                        }
+                    } else {
+                        t_dirs.push(entry.0.clone());
+                    }
+                }
+                CopiedTop { src: src.clone(), dst: dst.clone(), files: t_files, dirs: t_dirs }
+            })
+            .collect();
+        return finish_move(&copied_tops, p);
     }
     Ok(Copied::Done(tops))
     })();
@@ -917,6 +997,22 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    fn snapshot_top(src: &Path, dst: &Path) -> CopiedTop {
+        let mut walked = Vec::new();
+        walk_in(src, PathBuf::new(), &mut walked, None).unwrap();
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for (path, _, size) in walked {
+            if size.is_some() {
+                let (len, mtime) = file_stamp(&path).unwrap();
+                files.push((path, len, mtime));
+            } else {
+                dirs.push(path);
+            }
+        }
+        CopiedTop { src: src.to_path_buf(), dst: dst.to_path_buf(), files, dirs }
+    }
+
     #[test]
     fn a_move_cancelled_during_source_cleanup_stops_at_the_item_boundary() {
         let d = tmp("movecancel");
@@ -930,7 +1026,7 @@ mod tests {
         fs::create_dir_all(dst.join("src2")).unwrap();
         fs::write(dst.join("src1/a.txt"), "a").unwrap();
         fs::write(dst.join("src2/b.txt"), "b").unwrap();
-        let tops = vec![(src1.clone(), dst.join("src1")), (src2.clone(), dst.join("src2"))];
+        let tops = vec![snapshot_top(&src1, &dst.join("src1")), snapshot_top(&src2, &dst.join("src2"))];
         let p = Progress::new(String::new());
         // let the first item finish, then cancel before the second
         let mut calls = 0;
@@ -948,12 +1044,46 @@ mod tests {
         fs::remove_dir_all(&dst).unwrap();
         fs::create_dir_all(dst.join("src1")).unwrap();
         fs::write(dst.join("src1/a.txt"), "a").unwrap();
-        let tops = vec![(src1.clone(), dst.join("src1"))];
+        let tops = vec![snapshot_top(&src1, &dst.join("src1"))];
         match finish_move_with(&tops, &Progress::new(String::new()), || false).unwrap() {
             Copied::Cancelled => {}
             _ => panic!("expected a cancelled move"),
         }
         assert!(src1.join("a.txt").is_file() && !dst.join("src1").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cross_volume_move_keeps_files_added_or_modified_after_walk() {
+        let d = tmp("move-race");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        fs::create_dir_all(src.join("sub/empty")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("same.txt"), "unchanged").unwrap();
+        fs::write(src.join("sub/edited.txt"), "old").unwrap();
+        let top = snapshot_top(&src, &dst.join("src"));
+
+        // simulate concurrent changes after the walk/copy snapshot
+        fs::write(src.join("sub/new.txt"), "never copied").unwrap();
+        fs::write(src.join("sub/edited.txt"), "newer content").unwrap();
+
+        let err = finish_move_with(&[top], &Progress::new(String::new()), || true).unwrap_err();
+        assert!(err.contains("src"), "expected notice naming source, got: {err}");
+        assert!(!src.join("same.txt").exists(), "unchanged copied file should be removed");
+        assert!(!src.join("sub/empty").exists(), "empty walked subfolder should be removed");
+        assert_eq!(fs::read_to_string(src.join("sub/new.txt")).unwrap(), "never copied");
+        assert_eq!(fs::read_to_string(src.join("sub/edited.txt")).unwrap(), "newer content");
+
+        // an unmodified tree still removes everything cleanly
+        let clean_src = d.join("clean");
+        fs::create_dir_all(clean_src.join("nested")).unwrap();
+        fs::write(clean_src.join("nested/ok.txt"), "ok").unwrap();
+        let clean_top = snapshot_top(&clean_src, &dst.join("clean"));
+        match finish_move_with(&[clean_top], &Progress::new(String::new()), || true).unwrap() {
+            Copied::Done(moved) => assert_eq!(moved, vec![(clean_src.clone(), dst.join("clean"))]),
+            other => panic!("expected Done, got {other:?}"),
+        }
+        assert!(!clean_src.exists());
         let _ = fs::remove_dir_all(&d);
     }
 
