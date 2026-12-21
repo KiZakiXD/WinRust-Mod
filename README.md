@@ -37,7 +37,7 @@ This fork is my own take on WinRust, built for me and my friends. Upstream does 
 What is different here:
 
 - **Power profiles** — Hemat, Seimbang and Estetik, picked by hand or following the charger. Hemat puts widgets, blur and polling to sleep; Estetik spends the power on looks.
-- **Lord look** — one click in Bar settings for a dark glass dock with big colour icons. One more click puts your old look back. It is a preset, not a lock-in.
+- **Lord look** — one click in Bar settings for a compact clear-glass dock. One more click puts your old look back. It is a preset, not a lock-in.
 - **Dynamic Island** — music and notifications first, then volume, brightness, charger, Wi-Fi, Caps Lock and the timer. It morphs smoothly, and every part of it can be switched off, animation included. Off means off: no island, no timer watching for it.
 - **Quieter defaults** — no network auto-update, no mod store, no screenshot upload, and the irreversible purge is out of the payload.
 - **Live wallpaper that behaves** — it pauses on lock, on Battery Saver, behind a covered desktop, and when another wallpaper engine is already rendering.

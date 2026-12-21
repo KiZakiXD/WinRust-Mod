@@ -69,9 +69,15 @@ pub(crate) unsafe fn add_volume(delta: i32) {
         // from the device itself, not the last poll: it may be up to a second old or from the previous device
         let now = e.GetMasterVolumeLevelScalar().map(|f| (f * 100.0).round() as i32).unwrap_or(VOL.get().0);
         let v = (now.max(0) + delta).clamp(0, 100);
-        let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null());
-        let _ = e.SetMute(v == 0, null());
-        read_volume();
+        let vol_ok = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null()).is_ok();
+        let mute_ok = e.SetMute(v == 0, null()).is_ok();
+        // the wheel path runs per notch: no second endpoint lookup just to
+        // read back what was just set (read_volume stays for failures)
+        if vol_ok && mute_ok {
+            VOL.set((v, v == 0));
+        } else {
+            read_volume();
+        }
     }
 }
 

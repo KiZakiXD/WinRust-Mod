@@ -368,7 +368,12 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
     let (pt, pb) = (top + sc(4), bot - sc(4));
     for (i, s) in t.iter().enumerate() {
         let w = ws.get(i).copied().unwrap_or(0);
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        // on the glass dock the pill is the same glass, not a grey slab over it
+        if mac_dock() {
+            mac::field(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, 0.35, sc(8));
+        } else {
+            fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        }
         SelectObject(dc, f_small);
         if s.contains('\n') {
             // the compact pill: one line per reading, each centred in its own half, never overlapping

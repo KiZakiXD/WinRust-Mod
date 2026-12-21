@@ -553,6 +553,31 @@ thread_local! {
 
 thread_local! { static DRAG_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) }; }
 
+// The wheel over the bar is volume. A fast scroll fires a notch every few ms,
+// and each one used to pay an audio-endpoint lookup, a tooltip repaint and a
+// full bar repaint on the UI thread, which the pointer felt as lag. Notches
+// inside 50 ms are summed and applied once (timer 47 flushes the tail), so
+// volume work is capped at 20 a second however fast the wheel spins.
+thread_local! {
+    static WHEEL_PENDING: Cell<i32> = const { Cell::new(0) };
+    static WHEEL_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+unsafe fn wheel_flush(hwnd: HWND) {
+    let delta = WHEEL_PENDING.replace(0);
+    if delta == 0 {
+        return;
+    }
+    WHEEL_AT.set(now_ms());
+    add_volume(delta);
+    press(VOL_I); // the speaker flashes so it is clear what the wheel changed
+    KillTimer(hwnd, 2);
+    if !fly::any_open() && show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I), false) {
+        SetTimer(hwnd, 6, 1200, None); // and the level shows above it for a moment
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
 /// Right click on Start: the Win+X menu (Explorer's own is gone with the bar).
 /// Win+X: (label in ru/en/ja/pt/zh, target); "!" targets are actions of ours, the rest goes through `open`.
 const WINX_TOOLS: [(&str, &str, &str, &str, &str, &str); 16] = [
@@ -996,6 +1021,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 44 => edge_watch(hwnd),
+        WM_TIMER if wp == 47 => {
+            KillTimer(hwnd, 47);
+            wheel_flush(hwnd);
+        }
         WM_TIMER if wp == 45 => drop_target::bring_rest(hwnd), // a drag rested on an app button: its first window comes forward
         WM_TIMER if wp == 46 => drop_target::drag_tick(), // a drag is over the bar: its picture stays above the bar, the cancel is polled
         EXPLORER_GONE => explorer_gone(hwnd),
@@ -1164,13 +1193,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // the wheel on the Task View button goes through the virtual desktops (#367), with Explorer's own shortcuts
         WM_MOUSEWHEEL if HOT.get() == TASKVIEW && !find_other("Shell_TrayWnd").is_null() => step_desktops(if (wp >> 16) as i16 > 0 { -1 } else { 1 }),
         WM_MOUSEWHEEL => {
-            add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
-            press(VOL_I); // the speaker flashes so it is clear what the wheel changed
-            KillTimer(hwnd, 2);
-            if !fly::any_open() && show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I), false) {
-                SetTimer(hwnd, 6, 1200, None); // and the level shows above it for a moment
+            // wheel anywhere on the bar = volume, coalesced (see WHEEL_PENDING)
+            WHEEL_PENDING.set(WHEEL_PENDING.get() + if (wp >> 16) as i16 > 0 { 2 } else { -2 });
+            if now_ms().saturating_sub(WHEEL_AT.get()) >= 50 {
+                wheel_flush(hwnd);
+            } else {
+                SetTimer(hwnd, 47, 50, None);
             }
-            InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let x = (lp & 0xffff) as i16 as i32;

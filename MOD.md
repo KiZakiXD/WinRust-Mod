@@ -45,13 +45,13 @@ cherry-picked from pull requests the maintainer closed without merging
   interrupting it bends instead of jumping. Master switch, per-function
   switches and a no-animation option are in the same settings page;
   off stops the island's timer and media watching too.
-- Lord look preset (Bar settings → Saved looks): one click for a dark
-  glass dock at the bottom, big colour icons and CPU/RAM/network pills
-  in the dock; a second click puts your old look back exactly. The
-  power profile still gates the costly parts — Seimbang reads widgets
-  at most every five seconds and stretches glass re-bakes to the same
-  cadence, Hemat draws solid and lets
-  the widgets sleep.
+- Lord look preset (Bar settings → Saved looks): one click for a compact
+  clear-glass dock at the bottom (38 px, 28 px icons) with CPU/RAM/network
+  pills in the same glass; a second click puts your old look back exactly.
+  The preset never re-bakes its glass on a timer, so a page scrolling under
+  the dock does not pay a screen capture. The power profile still gates the
+  costly parts — Seimbang reads widgets at most every five seconds, Hemat
+  draws solid and lets the widgets sleep.
 
 Discord and other Electron/.NET apps keep running as usual; only the
 shell is replaced. Upstream license (MIT OR Apache-2.0) is unchanged.
