@@ -1,8 +1,11 @@
 # WinRust-Mod
 
-Fork of [WinRust](https://github.com/The-Rustceeans/WinRust) tuned for a
-ThinkPad T490s: lighter idle CPU/battery use, the same aesthetic shell,
-and a live wallpaper that pauses instead of draining the battery.
+Fork of [WinRust](https://github.com/The-Rustceeans/WinRust) for general
+Windows laptops and PCs: lighter idle CPU/battery use, the same aesthetic
+shell, and a live wallpaper that pauses instead of draining the battery.
+Defaults adapt to the machine — charger, Battery Saver, lock state — they
+are not tuned for one laptop. A ThinkPad T490 is the reference test
+machine, nothing more.
 
 `main` mirrors upstream. `mod` is the release branch: upstream fixes
 cherry-picked from pull requests the maintainer closed without merging
@@ -10,10 +13,25 @@ cherry-picked from pull requests the maintainer closed without merging
 
 - Dangerous-bug fixes first: cross-volume move, hosts debloat,
   `update all` purge/debloat, End process, watchdog.
-- Network auto-update off, mod store off, screenshot upload off,
-  purge out of the payload.
+- Network auto-update off, mod store off, screenshot upload removed,
+  purge out of the payload. Dead UI for all of those is hidden too.
 - Idle timers slowed down; live wallpaper pauses on lock, Battery
-  Saver, and a covered desktop, with a speed cap on battery.
+  Saver, a covered desktop, and when another wallpaper engine
+  (Wallpaper Engine, Lively) is rendering; battery height/fps caps
+  are settable in Settings.
+- Power profile in Settings → Power: Auto / Hemat / Seimbang / Estetik.
+  Auto follows the charger — plugged in (or a desktop with no battery)
+  is Estetik, on battery Seimbang, Battery Saver or a low battery Hemat.
+  Hemat trims widget reads, glass blur, island stats, hover previews and
+  folder-size auto-calculation at read time; it never rewrites your
+  settings, so switching back restores everything.
+- Native desktop toggle (Settings → Personalization) for Wallpaper
+  Engine users; applies at the next sign-in.
+- A refused IFEO registry write (tamper protection, antivirus) now
+  degrades that one redirect with a readable warning instead of failing
+  the whole install.
+- After sleep, the bar, island, desktop and live wallpaper repaint and
+  re-fit themselves.
 
 Discord and other Electron/.NET apps keep running as usual; only the
 shell is replaced. Upstream license (MIT OR Apache-2.0) is unchanged.
