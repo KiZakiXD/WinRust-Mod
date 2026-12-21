@@ -65,6 +65,11 @@ pub fn combo(s: &str) -> Option<(u32, u32)> {
 pub const STORE: &str = "https://raw.githubusercontent.com/The-Rustceeans/WinRust/main/mods/";
 pub const HOWTO: &str = "https://github.com/The-Rustceeans/WinRust/blob/main/mods/README.md";
 
+/// WinRust-Mod: the store is off until STORE/HOWTO and the verified-list key
+/// (update-key.pub) point at the Mod's own repository. Mods already in the
+/// mods folder keep loading; only downloading/installing from the store stops.
+pub const STORE_ENABLED: bool = false;
+
 /// One line of `mods/index.txt`: `file.txt | Name | What it does | Author` (author optional).
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct Entry {
@@ -93,6 +98,9 @@ pub fn safe_file(f: &str) -> bool {
 
 /// A text file over HTTPS with the curl.exe that ships with Windows 10 1803+ (no window, 15 s at most).
 pub fn fetch(url: &str) -> Option<String> {
+    if !STORE_ENABLED && url.starts_with(STORE) {
+        return None; // WinRust-Mod: no store downloads (script fetch stays)
+    }
     use std::os::windows::process::CommandExt;
     let curl = PathBuf::from(std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join(r"System32\curl.exe");
     let o = std::process::Command::new(curl).args(["-fsSL", "--max-time", "15", "--proto", "=https", url]).creation_flags(0x0800_0000).output().ok()?;
@@ -125,6 +133,9 @@ pub fn installed(file: &str) -> bool {
 /// Saves a downloaded mod. A command mod is refused when it has no line a mod can use (a 404 page, a typo); a script mod
 /// is checked by the caller (it compiles it) before this.
 pub fn install(file: &str, text: &str) -> Result<Vec<Mod>, String> {
+    if !STORE_ENABLED {
+        return Err("mod store is disabled in WinRust-Mod".into());
+    }
     let mods = parse(text);
     if !safe_file(file) || (mods.is_empty() && !file.ends_with(".rhai")) {
         return Err(format!("{file}: not a mod"));

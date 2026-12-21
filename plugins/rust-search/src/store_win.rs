@@ -261,6 +261,9 @@ fn hit_at(x: i32, y: i32) -> Option<Hit> {
 }
 
 pub unsafe fn open(main: HWND) {
+    if !mods::STORE_ENABLED {
+        return; // WinRust-Mod: no store window (it would only show "no connection")
+    }
     let old = ss(|s| s.hwnd) as HWND;
     if !old.is_null() && IsWindow(old) != 0 {
         ShowWindow(old, SW_RESTORE);
