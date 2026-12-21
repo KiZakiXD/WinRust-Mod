@@ -15,41 +15,74 @@ static PREV_DESKTOP: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SynthKey {
     Mask,
-    WinRelease(u16),
+    Release { vk: u16, extended: bool },
 }
 
-static SYNTH: std::sync::OnceLock<std::sync::mpsc::SyncSender<SynthKey>> = std::sync::OnceLock::new();
+static SYNTH: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<SynthKey>>> = std::sync::OnceLock::new();
+static SYNTH_BLOCKED: AtomicBool = AtomicBool::new(false);
 
-/// Returns the dedicated worker channel that runs `SendInput` off the `WH_KEYBOARD_LL` thread.
-/// Calling `SendInput` or `keybd_event` synchronously inside `kb_hook` deadlocks any upstream low-level hook
-/// blocked in `CallNextHookEx` until `LowLevelHooksTimeout` expires (#1069).
-fn synth_tx() -> &'static std::sync::mpsc::SyncSender<SynthKey> {
+/// Spawns the dedicated worker thread that runs `SendInput` off the `WH_KEYBOARD_LL` thread.
+/// Called during startup via `update_remote_fg` before `SetWindowsHookExW` so `kb_hook` never spawns an OS thread
+/// or calls `SendInput` synchronously, which deadlocks upstream hooks blocked in `CallNextHookEx` until `LowLevelHooksTimeout` (#1069).
+fn init_synth() {
     SYNTH.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<SynthKey>(16);
-        let _ = std::thread::Builder::new().name("kb-synth".into()).spawn(move || {
+        std::thread::Builder::new().name("kb-synth".into()).spawn(move || {
             for cmd in rx {
-                unsafe {
+                let ok = unsafe {
                     match cmd {
-                        SynthKey::Mask => { tap_mask(); }
-                        SynthKey::WinRelease(vk) => { win_release(vk); }
+                        SynthKey::Mask => tap_mask(),
+                        SynthKey::Release { vk, extended } => masked_release(vk, extended),
                     }
+                };
+                if !ok {
+                    SYNTH_BLOCKED.store(true, Relaxed);
                 }
             }
-        });
-        tx
-    })
+        }).ok().map(|_| tx)
+    });
 }
 
-fn send_synth(tx: &std::sync::mpsc::SyncSender<SynthKey>, cmd: SynthKey) -> bool {
-    tx.try_send(cmd).is_ok()
+fn send_synth(tx: Option<&std::sync::mpsc::SyncSender<SynthKey>>, blocked: bool, cmd: SynthKey) -> bool {
+    if blocked {
+        return false;
+    }
+    tx.is_some_and(|tx| tx.try_send(cmd).is_ok())
 }
 
 fn queue_mask() {
-    send_synth(synth_tx(), SynthKey::Mask);
+    send_synth(SYNTH.get().and_then(Option::as_ref), SYNTH_BLOCKED.load(Relaxed), SynthKey::Mask);
 }
 
-fn queue_win_release(vk: u16) -> bool {
-    send_synth(synth_tx(), SynthKey::WinRelease(vk))
+fn queue_release(vk: u16, extended: bool) -> bool {
+    send_synth(SYNTH.get().and_then(Option::as_ref), SYNTH_BLOCKED.load(Relaxed), SynthKey::Release { vk, extended })
+}
+
+/// True when the foreground process rejects our `TOKEN_QUERY` (elevated under UIPI or protected anti-cheat),
+/// meaning `SendInput` from this process will be blocked.
+unsafe fn fg_blocks_synth(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, GetLastError},
+        Security::TOKEN_QUERY,
+        System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if proc.is_null() {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    let mut tok: HANDLE = null_mut();
+    let ok = OpenProcessToken(proc, TOKEN_QUERY, &mut tok);
+    let err = if ok == 0 { GetLastError() } else { 0 };
+    CloseHandle(proc);
+    if ok != 0 {
+        CloseHandle(tok);
+        false
+    } else {
+        err == ERROR_ACCESS_DENIED
+    }
 }
 
 /// The Win keys Windows still holds down although their release already went by.
@@ -94,18 +127,22 @@ fn is_remote_desktop_window(class: &str, exe_file: &str) -> bool {
     ) || file.starts_with("qemu-system-")
 }
 
-/// Updates `REMOTE_FG` on the UI thread so `kb_hook` never queries process or window state.
+/// Updates `REMOTE_FG` and `SYNTH_BLOCKED` on the UI thread so `kb_hook` never queries process or window state.
 pub(super) unsafe fn update_remote_fg(fg: HWND) {
+    init_synth();
     if fg.is_null() || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
         REMOTE_FG.store(false, Relaxed);
+        SYNTH_BLOCKED.store(false, Relaxed);
         return;
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(fg, &mut pid);
     if pid == std::process::id() {
         REMOTE_FG.store(false, Relaxed);
+        SYNTH_BLOCKED.store(false, Relaxed);
         return;
     }
+    SYNTH_BLOCKED.store(fg_blocks_synth(pid), Relaxed);
     let mut cls = [0u16; 64];
     let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
     let class = String::from_utf16_lossy(&cls[..n]);
@@ -140,12 +177,7 @@ fn switch_desktop(target: usize, with_win: bool) {
     if target == cur || target >= count { return }
     PREV_DESKTOP.store(cur, Relaxed);
     let key = if target > cur { VK_RIGHT } else { VK_LEFT };
-    let tap = |vk: u16, up: bool| {
-        let mut i: INPUT = unsafe { zeroed() };
-        i.r#type = INPUT_KEYBOARD;
-        i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
-        i
-    };
+    let tap = |vk: u16, up: bool| key_input(vk, if up { KEYEVENTF_KEYUP } else { 0 });
     for _ in 0..cur.abs_diff(target) {
         if with_win {
             let seq = [tap(VK_LWIN, false), tap(VK_CONTROL, false), tap(key, false), tap(key, true), tap(VK_CONTROL, true), tap(0xE8, false), tap(0xE8, true), tap(VK_LWIN, true)];
@@ -289,7 +321,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             let stuck = stuck_win(next_win, sys);
             for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
                 if stuck & bit != 0 {
-                    queue_win_release(vk);
+                    queue_release(vk, true);
                 }
             }
         }
@@ -507,8 +539,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 if matches!(k.vkCode as u16, VK_LMENU | VK_RMENU | VK_MENU) && !down {
                     SWITCHING.store(false, Relaxed);
-                    queue_mask(); // the target app must not take the lone Alt release as "open the menu bar"
+                    // Swallow the real Alt release and send [0xE8, Alt-up] atomically off-hook so the real Alt-up
+                    // cannot outrun the mask and open the target app's menu bar.
+                    let queued = queue_release(k.vkCode as u16, k.vkCode as u16 == VK_RMENU);
                     PostMessageW(bar, ALT_UP, 0, 0);
+                    if queued {
+                        return 1;
+                    }
                 }
             }
             if k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32 {
@@ -521,11 +558,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
                     // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
                     // clears WIN_ALONE before the release.
-                    let queued = queue_win_release(k.vkCode as u16);
+                    let queued = queue_release(k.vkCode as u16, true);
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
                     if queued {
-                        return 1; // queue full or uninitialized: the real release must get through
-                    }
+                        return 1;
+                    } // otherwise (UIPI/blocked, queue full, or worker unavailable) let the real release through
                 }
             } else if down {
                 WIN_ALONE.store(false, Relaxed); // Win+something else: a shortcut, not a Start press
@@ -618,16 +655,20 @@ mod tests {
     }
 
     #[test]
-    fn send_synth_is_nonblocking_and_reports_capacity_and_disconnect() {
+    fn send_synth_is_nonblocking_and_respects_blocked_and_unavailable_states() {
         use super::{send_synth, SynthKey};
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        assert!(send_synth(&tx, SynthKey::Mask));
-        assert!(send_synth(&tx, SynthKey::WinRelease(VK_LWIN)));
-        assert!(!send_synth(&tx, SynthKey::WinRelease(VK_RWIN)), "full channel must not block");
+        let lwin = SynthKey::Release { vk: VK_LWIN, extended: true };
+        let rwin = SynthKey::Release { vk: VK_RWIN, extended: true };
+        assert!(!send_synth(None, false, lwin), "uninitialized worker falls back to real release");
+        assert!(!send_synth(Some(&tx), true, lwin), "UIPI-blocked foreground falls back to real release");
+        assert!(send_synth(Some(&tx), false, SynthKey::Mask));
+        assert!(send_synth(Some(&tx), false, lwin));
+        assert!(!send_synth(Some(&tx), false, rwin), "full channel must not block");
         assert_eq!(rx.recv().unwrap(), SynthKey::Mask);
-        assert_eq!(rx.recv().unwrap(), SynthKey::WinRelease(VK_LWIN));
+        assert_eq!(rx.recv().unwrap(), lwin);
         drop(rx);
-        assert!(!send_synth(&tx, SynthKey::WinRelease(VK_LWIN)), "disconnected worker falls back to real release");
+        assert!(!send_synth(Some(&tx), false, lwin), "disconnected worker falls back to real release");
     }
 
     #[test]

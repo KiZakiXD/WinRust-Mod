@@ -174,7 +174,7 @@ pub(crate) unsafe fn click_group(wins: &[HWND]) -> bool {
     }
 }
 
-fn key_input(vk: u16, flags: u32) -> INPUT {
+pub(super) fn key_input(vk: u16, flags: u32) -> INPUT {
     let mut i: INPUT = unsafe { zeroed() };
     i.r#type = INPUT_KEYBOARD;
     i.Anonymous.ki.wVk = vk;
@@ -188,10 +188,11 @@ pub(super) unsafe fn tap_mask() -> bool {
     SendInput(v.len() as u32, v.as_ptr(), size_of::<INPUT>() as i32) == v.len() as u32
 }
 
-/// Releases a Win key with an unassigned key tap before it (so no Start opens): one SendInput call, so no real key lands in
-/// between. false = Windows took nothing or only a part.
-pub(super) unsafe fn win_release(vk: u16) -> bool {
-    let v = [key_input(0xE8, 0), key_input(0xE8, KEYEVENTF_KEYUP), key_input(vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
+/// Releases a Win or Alt key with an unassigned 0xE8 tap before it (so no Start menu or window menu bar opens): one
+/// SendInput call, so no real key lands in between. false = Windows took nothing or only a part.
+pub(super) unsafe fn masked_release(vk: u16, extended: bool) -> bool {
+    let up = KEYEVENTF_KEYUP | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+    let v = [key_input(0xE8, 0), key_input(0xE8, KEYEVENTF_KEYUP), key_input(vk, up)];
     SendInput(v.len() as u32, v.as_ptr(), size_of::<INPUT>() as i32) == v.len() as u32
 }
 
