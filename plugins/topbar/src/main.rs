@@ -1020,7 +1020,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == LANG_TIMER => {
             // the IME label can lag half a second; the drag poll below cannot
             thread_local!(static LANG_TICK: Cell<u32> = const { Cell::new(0) });
-            if LANG_TICK.replace(LANG_TICK.get() + 1) % 3 == 0 {
+            if LANG_TICK.replace((LANG_TICK.get() + 1) % 3) == 2 {
                 refresh_lang();
             }
             drop_target::poll(); // a drag held over a button of an elevated bar (no drop target there) brings its window forward

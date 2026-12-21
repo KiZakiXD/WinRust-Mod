@@ -239,6 +239,7 @@ pub(crate) fn stays_open(over: bool, quiet: u64, pinned: bool) -> bool {
 
 /// Which size the island wants now. Pure, so the rules have tests. `open`: the pointer opened it or a click keeps it
 /// open; `hud`: it has a change to show; `rest`: the setting (rest_mode); `covered`: a maximized window is under it.
+#[cfg(test)]
 pub(crate) fn target(open: bool, hud: bool, rest: u32, timer: bool, covered: bool, stats: bool) -> Size { target_live(open, hud, rest, timer, covered, stats, false) }
 pub(crate) fn target_live(open: bool, hud: bool, rest: u32, timer: bool, covered: bool, stats: bool, live: bool) -> Size {
     if open {
@@ -279,6 +280,7 @@ fn dims_hud(s: Size, wide: bool, has_media: bool, hud: Option<(f32, f32)>) -> (f
 fn spring_params(expand: bool, vertical: bool) -> (f32, f32) {
     match (expand, vertical) { (true, false) => (600.0, 40.0), (true, true) => (560.0, 42.0), (false, _) => (760.0, 54.0) }
 }
+#[cfg(test)]
 pub(crate) fn spring(x: f32, v: f32, to: f32, dt: f32) -> (f32, f32) { spring_kd(x, v, to, dt, 600.0, 40.0) }
 fn spring_kd(mut x: f32, mut v: f32, to: f32, dt: f32, k: f32, d: f32) -> (f32, f32) {
     // small fixed sub-steps: a late frame (50 ms) must not make the spring blow up
