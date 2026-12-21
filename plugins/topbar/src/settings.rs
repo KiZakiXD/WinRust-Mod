@@ -611,6 +611,7 @@ struct LordUndo {
     autohide: i18n::style::AutoHide,
     glass: i18n::style::GlassCfg,
     widgets: [u32; 4], // cpu, memory, network, compact
+    follow: i18n::style::WindowsLooks, // Follow Windows light/dark looks, cleared by applying any style
 }
 
 fn lord_undo_file() -> PathBuf {
@@ -622,25 +623,43 @@ fn lord_undo_text(u: &LordUndo) -> String {
     let side = match u.side { i18n::style::Side::Bottom => "bottom", i18n::style::Side::Top => "top", i18n::style::Side::Left => "left", i18n::style::Side::Right => "right" };
     let hide = match u.autohide { i18n::style::AutoHide::Off => "off", i18n::style::AutoHide::Smart => "smart", i18n::style::AutoHide::Always => "always" };
     let glass = i18n::style::glass_text(&u.glass).lines().map(|l| format!("glass.{l}\n")).collect::<String>();
-    format!("style={}\ncolors={colors}\nopacity={}\nside={side}\nautohide={hide}\nwidgets={},{},{},{}\n{glass}", u.style.name(), u.opacity, u.widgets[0], u.widgets[1], u.widgets[2], u.widgets[3])
+    format!("style={}\ncolors={colors}\nopacity={}\nside={side}\nautohide={hide}\nwidgets={},{},{},{}\nfollow.light={}\nfollow.dark={}\n{glass}", u.style.name(), u.opacity, u.widgets[0], u.widgets[1], u.widgets[2], u.widgets[3], u.follow.light, u.follow.dark)
 }
 
+/// Strict: a torn or foreign file is no snapshot at all, never a half restore.
 fn lord_undo_parse(text: &str) -> Option<LordUndo> {
-    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('='))).map(str::trim);
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
+    let style_name = get("style")?.trim();
+    let style = i18n::style::ALL.into_iter().find(|s| s.name() == style_name)?;
+    let parts: Vec<&str> = get("colors")?.split(',').collect();
+    if parts.len() != 7 {
+        return None;
+    }
     let mut colors = [u32::MAX; 7];
-    for (i, c) in get("colors")?.split(',').enumerate().take(7) {
+    for (i, c) in parts.iter().enumerate() {
         colors[i] = u32::from_str_radix(c.trim(), 16).ok()?;
     }
-    let w: Vec<u32> = get("widgets")?.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-    let glass = text.lines().filter_map(|l| l.strip_prefix("glass.")).collect::<Vec<_>>().join("\n");
+    let w: Vec<&str> = get("widgets")?.split(',').collect();
+    if w.len() != 4 {
+        return None;
+    }
+    let mut widgets = [0u32; 4];
+    for (i, v) in w.iter().enumerate() {
+        widgets[i] = v.trim().parse().ok()?;
+    }
+    let glass_lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("glass.")).collect();
+    if !glass_lines.iter().any(|l| l.starts_with("appearance=")) {
+        return None;
+    }
     Some(LordUndo {
-        style: i18n::style::Style::parse(get("style")?),
+        style,
         colors,
-        opacity: get("opacity")?.parse().ok()?,
-        side: match get("side")? { "top" => i18n::style::Side::Top, "left" => i18n::style::Side::Left, "right" => i18n::style::Side::Right, _ => i18n::style::Side::Bottom },
-        autohide: match get("autohide")? { "smart" => i18n::style::AutoHide::Smart, "always" => i18n::style::AutoHide::Always, _ => i18n::style::AutoHide::Off },
-        glass: i18n::style::parse_glass(&glass),
-        widgets: [*w.first()?, *w.get(1)?, *w.get(2)?, *w.get(3)?],
+        opacity: get("opacity")?.trim().parse().ok()?,
+        side: match get("side")?.trim() { "bottom" => i18n::style::Side::Bottom, "top" => i18n::style::Side::Top, "left" => i18n::style::Side::Left, "right" => i18n::style::Side::Right, _ => return None },
+        autohide: match get("autohide")?.trim() { "off" => i18n::style::AutoHide::Off, "smart" => i18n::style::AutoHide::Smart, "always" => i18n::style::AutoHide::Always, _ => return None },
+        glass: i18n::style::parse_glass(&glass_lines.join("\n")),
+        widgets,
+        follow: i18n::style::WindowsLooks { light: get("follow.light").unwrap_or("").to_string(), dark: get("follow.dark").unwrap_or("").to_string() },
     })
 }
 
@@ -650,40 +669,48 @@ fn lord_snapshot() -> LordUndo {
         style: now.style, colors: now.colors, opacity: now.opacity,
         side: i18n::style::side(), autohide: i18n::style::autohide_mode(), glass: i18n::style::glass_cfg(),
         widgets: [crate::opt(Opt::CpuWidget), crate::opt(Opt::MemWidget), crate::opt(Opt::NetWidget), crate::opt(Opt::CompactStats)],
+        follow: i18n::style::windows_looks(),
     }
 }
 
 unsafe fn lord_toggle() {
     use i18n::style::{self as st, Side, Style};
-    if let Ok(text) = std::fs::read_to_string(lord_undo_file()) {
-        if let Some(u) = lord_undo_parse(&text) {
-            st::set_side(u.side);
-            st::set_autohide_mode(u.autohide);
-            let _ = st::save_glass(&u.glass);
-            crate::set_opt(Opt::CpuWidget, u.widgets[0]);
-            crate::set_opt(Opt::MemWidget, u.widgets[1]);
-            crate::set_opt(Opt::NetWidget, u.widgets[2]);
-            crate::set_opt(Opt::CompactStats, u.widgets[3]);
-            st::Theme { name: String::new(), style: u.style, colors: u.colors, opacity: u.opacity }.apply();
-            let _ = std::fs::remove_file(lord_undo_file());
-            crate::widgets::poll_now();
-            relook(true);
-            return;
+    if lord_undo_file().exists() {
+        // A snapshot that cannot be read is never overwritten with the Lord
+        // look itself: that would eat the only way back.
+        let Some(u) = std::fs::read_to_string(lord_undo_file()).ok().and_then(|t| lord_undo_parse(&t)) else { return };
+        let restored = st::try_set_side(u.side)
+            .and_then(|()| st::try_set_autohide_mode(u.autohide))
+            .and_then(|()| st::save_glass(&u.glass))
+            .and_then(|()| st::Theme { name: String::new(), style: u.style, colors: u.colors, opacity: u.opacity }.try_apply())
+            .and_then(|()| st::set_windows_looks(&u.follow));
+        if restored.is_err() {
+            return; // keep the snapshot: the next click tries the way back again
         }
-    }
-    // snapshot first: without it the preset would eat the user's colours
-    if std::fs::write(lord_undo_file(), lord_undo_text(&lord_snapshot())).is_err() {
+        crate::set_opt(Opt::CpuWidget, u.widgets[0]);
+        crate::set_opt(Opt::MemWidget, u.widgets[1]);
+        crate::set_opt(Opt::NetWidget, u.widgets[2]);
+        crate::set_opt(Opt::CompactStats, u.widgets[3]);
+        let _ = std::fs::remove_file(lord_undo_file());
+        crate::widgets::poll_now();
+        relook(true);
         return;
     }
-    st::set_side(Side::Bottom);
-    st::set_autohide_mode(st::AutoHide::Off);
+    // snapshot first, atomically: without it the preset would eat the user's colours
+    let tmp = appdata_file("topbar-lord-undo.tmp");
+    if std::fs::write(&tmp, lord_undo_text(&lord_snapshot())).is_err() || std::fs::rename(&tmp, lord_undo_file()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    let _ = st::try_set_side(Side::Bottom);
+    let _ = st::try_set_autohide_mode(st::AutoHide::Off);
     let _ = st::save_glass(&lord_glass(st::glass_cfg()));
     st::reset_custom(); // the Oxid palette itself, opacity back to 100
     crate::set_opt(Opt::CpuWidget, 1);
     crate::set_opt(Opt::MemWidget, 1);
     crate::set_opt(Opt::NetWidget, 1);
     crate::set_opt(Opt::CompactStats, 1);
-    st::set_style(Style::Mac); // last: its broadcast repaints everything in the final state
+    let _ = st::try_set_style(Style::Mac); // last: its broadcast repaints everything in the final state
     crate::widgets::poll_now();
     relook(true);
 }
@@ -736,7 +763,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         1 => {
             let list = st::themes();
             let now = Theme::current("");
-            let lord_on = lord_undo_file().exists();
+            let lord_on = std::fs::read_to_string(lord_undo_file()).is_ok_and(|t| lord_undo_parse(&t).is_some());
             let mut v = vec![
                 head(t!("Пресет", "Preset", ja: "プリセット", pt: "Predefinição", zh: "预设")),
                 radio("Lord look", lord_on, || unsafe { lord_toggle() }).swatch(PALS[ALL.iter().position(|&s| s == st::Style::Mac).unwrap_or(0)].accent).hint(if lord_on {
@@ -2020,9 +2047,13 @@ mod tests {
         let lord = lord_glass(cfg);
         assert_eq!((lord.appearance, lord.search, lord.icon, lord.dock, lord.round, lord.look), (1, 2, 35, 44, 70, 5));
         assert!(!lord.bell && lord.links == 7, "fields the preset does not own stay the user's");
-        let undo = LordUndo { style: i18n::style::Style::Ruby, colors: [1, u32::MAX, 3, 4, 5, 6, 7], opacity: 85, side: i18n::style::Side::Top, autohide: i18n::style::AutoHide::Smart, glass: cfg, widgets: [2, 0, 1, 0] };
-        assert_eq!(lord_undo_parse(&lord_undo_text(&undo)), Some(undo));
+        let undo = LordUndo { style: i18n::style::Style::Ruby, colors: [1, u32::MAX, 3, 4, 5, 6, 7], opacity: 85, side: i18n::style::Side::Top, autohide: i18n::style::AutoHide::Smart, glass: cfg, widgets: [2, 0, 1, 0], follow: i18n::style::WindowsLooks { light: "Day = ivory".into(), dark: "Night".into() } };
+        assert_eq!(lord_undo_parse(&lord_undo_text(&undo)), Some(undo.clone()));
         assert_eq!(lord_undo_parse("junk"), None);
+        let text = lord_undo_text(&undo);
+        assert_eq!(lord_undo_parse(&text[..text.len() / 2]), None, "a torn snapshot is no snapshot");
+        assert_eq!(lord_undo_parse(&text.replace("widgets=2,0,1,0", "widgets=2,x,1,0")), None);
+        assert_eq!(lord_undo_parse(&text.replace("side=top", "side=banana")), None);
     }
 
     #[test]

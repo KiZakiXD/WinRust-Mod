@@ -973,9 +973,14 @@ impl Theme {
     }
     /// Switches every WinRust window to this look.
     pub fn apply(&self) {
-        set_bar_opacity(self.opacity);
-        let _ = save_colors(self.colors);
-        set_style(self.style);
+        let _ = self.try_apply();
+    }
+    /// The same, reporting a refused write (the Lord preset's undo must not
+    /// drop its snapshot when ProgramData says no).
+    pub fn try_apply(&self) -> io::Result<()> {
+        try_set_bar_opacity(self.opacity)?;
+        save_colors(self.colors)?;
+        try_set_style(self.style)
     }
     /// A single-line code that carries this look, for chat or Discord.
     pub fn share_code(&self) -> String {

@@ -37,8 +37,9 @@ unsafe fn class_of(w: HWND) -> String {
 /// Once a second (the status tick): take an Argus monitor that is invisible because its taskbar is, follow its
 /// width, and let the stand-in track the layout. Everything is cheap window queries; Argus does the rest.
 pub(crate) unsafe fn poll(hwnd: HWND) {
-    // a side bar takes no strip (like the widgets): give one back if the bar was horizontal before
-    if vert() {
+    // a side bar takes no strip (like the widgets), and neither does Hemat:
+    // give one back if the bar was horizontal before
+    if vert() || i18n::power::hemat() {
         if ARGUS.get() != 0 {
             release(hwnd);
         }

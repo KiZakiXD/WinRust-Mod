@@ -251,6 +251,7 @@ pub(crate) fn poll() -> bool {
         LAST.store(0, Relaxed);
         let own = std::mem::take(&mut *OWN.lock().unwrap());
         let mods = std::mem::take(&mut *TEXTS.lock().unwrap());
+        *STAMP.lock().unwrap() = None; // leaving Hemat reloads the mod pills even if the file never changed
         return !own.is_empty() || !mods.is_empty();
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());

@@ -36,7 +36,8 @@ cherry-picked from pull requests the maintainer closed without merging
   glass dock at the bottom, big colour icons and CPU/RAM/network pills
   in the dock; a second click puts your old look back exactly. The
   power profile still gates the costly parts — Seimbang reads widgets
-  and re-bakes glass every five seconds, Hemat draws solid and lets
+  at most every five seconds and stretches glass re-bakes to the same
+  cadence, Hemat draws solid and lets
   the widgets sleep.
 
 Discord and other Electron/.NET apps keep running as usual; only the
