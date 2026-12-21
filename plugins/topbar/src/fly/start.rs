@@ -47,7 +47,8 @@ pub(super) fn list_y() -> i32 { fav_y() + fav_h() + cap_h() }
 pub(super) fn fav_y() -> i32 { if store_on() { 128 } else { 66 } }
 /// The mod store's row: WinRust's styles show it unless it is switched off, the macOS style only when asked to.
 pub(super) fn store_on() -> bool {
-    if crate::mac() { i18n::style::glass_cfg().store } else { crate::opt(crate::Opt::NoStore) == 0 }
+    // WinRust-Mod: no dead banner while the store itself is off
+    winrust_common::mods::STORE_ENABLED && if crate::mac() { i18n::style::glass_cfg().store } else { crate::opt(crate::Opt::NoStore) == 0 }
 }
 /// Height of Start's favourites row in the macOS style (0 when it is off, a search is typed, or nothing qualifies).
 pub(super) fn fav_h() -> i32 { if fav_on() { fav_full() } else { 0 } }

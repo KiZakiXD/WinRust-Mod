@@ -21,9 +21,11 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
     let q = q.trim();
     let ql = q.to_lowercase();
     let mut v = vec![];
-    // the mod store: "mods", "мод", "store", "магазин"
+    // local mods: "mods", "мод"; the store words only while the store is on (WinRust-Mod: off)
     let first = ql.split(' ').next().unwrap_or("");
-    if ["mod", "mods", "мод", "моды", "модов", "store", "магазин"].contains(&first) {
+    let mod_word = ["mod", "mods", "мод", "моды", "модов"].contains(&first);
+    let store_word = mods::STORE_ENABLED && ["store", "магазин"].contains(&first);
+    if mod_word || store_word {
         store_rows(&mut v);
         return v;
     }
@@ -72,9 +74,13 @@ pub fn store_act(act: &str) -> Option<(bool, bool, &str)> {
 
 /// "mods" in the search card: the store opens in its own window; the folder and the how-to are one Enter away too.
 fn store_rows(v: &mut Vec<String>) {
-    v.push(row(t!("Открыть магазин модов", "Open the mod store", ja: "MOD ストアを開く", pt: "Abrir a loja de mods", zh: "打开模组商店", es: "Abrir la tienda de mods", de: "Mod-Store öffnen", fr: "Ouvrir la boutique de mods", tr: "Mod mağazasını aç", tw: "開啟模組商店"), t!("Фишки от сообщества, проверенные модератором", "Features from the community, checked by a moderator", ja: "コミュニティ製の機能、モデレーター確認済み", pt: "Recursos da comunidade, verificados por um moderador", zh: "社区制作的功能，经审核员审核", es: "Funciones de la comunidad, revisadas por un moderador", de: "Funktionen aus der Community, von einem Moderator geprüft", fr: "Fonctionnalités proposées par la communauté et vérifiées par un modérateur", tr: "Topluluk özellikleri, moderatör kontrolünden geçmiş", tw: "社群製作的功能，經審核員審查"), "\u{E719}", "store"));
+    if mods::STORE_ENABLED {
+        v.push(row(t!("Открыть магазин модов", "Open the mod store", ja: "MOD ストアを開く", pt: "Abrir a loja de mods", zh: "打开模组商店", es: "Abrir la tienda de mods", de: "Mod-Store öffnen", fr: "Ouvrir la boutique de mods", tr: "Mod mağazasını aç", tw: "開啟模組商店"), t!("Фишки от сообщества, проверенные модератором", "Features from the community, checked by a moderator", ja: "コミュニティ製の機能、モデレーター確認済み", pt: "Recursos da comunidade, verificados por um moderador", zh: "社区制作的功能，经审核员审核", es: "Funciones de la comunidad, revisadas por un moderador", de: "Funktionen aus der Community, von einem Moderator geprüft", fr: "Fonctionnalités proposées par la communauté et vérifiées par un modérateur", tr: "Topluluk özellikleri, moderatör kontrolünden geçmiş", tw: "社群製作的功能，經審核員審查"), "\u{E719}", "store"));
+    }
     v.push(row(t!("Папка модов", "Mods folder", ja: "MOD フォルダー", pt: "Pasta de mods", zh: "模组文件夹", es: "Carpeta de mods", de: "Mods-Ordner", fr: "Dossier des mods", tr: "Mod klasörü", tw: "模組資料夾"), r"%APPDATA%\WinRust\mods", "\u{E838}", "mods"));
-    v.push(row(t!("Сделать свой мод", "Make your own mod", ja: "自分の MOD を作る", pt: "Criar seu próprio mod", zh: "制作自己的模组", es: "Crea tu propio mod", de: "Eigenen Mod erstellen", fr: "Créez votre propre mod", tr: "Kendi modunu yap", tw: "製作自己的模組"), t!("Формат и как добавить его в магазин", "The format and how to add it to the store", ja: "形式とストアへの追加方法", pt: "O formato e como adicioná-lo à loja", zh: "格式以及如何加入商店", es: "El formato y cómo añadirlo a la tienda", de: "Das Format und wie man ihn zum Store hinzufügt", fr: "Le format et la procédure pour l’ajouter à la boutique", tr: "Biçim ve mağazaya ekleme rehberi", tw: "格式與如何新增至商店"), "\u{E70F}", &format!("run:{}", mods::HOWTO)));
+    if mods::STORE_ENABLED {
+        v.push(row(t!("Сделать свой мод", "Make your own mod", ja: "自分の MOD を作る", pt: "Criar seu próprio mod", zh: "制作自己的模组", es: "Crea tu propio mod", de: "Eigenen Mod erstellen", fr: "Créez votre propre mod", tr: "Kendi modunu yap", tw: "製作自己的模組"), t!("Формат и как добавить его в магазин", "The format and how to add it to the store", ja: "形式とストアへの追加方法", pt: "O formato e como adicioná-lo à loja", zh: "格式以及如何加入商店", es: "El formato y cómo añadirlo a la tienda", de: "Das Format und wie man ihn zum Store hinzufügt", fr: "Le format et la procédure pour l’ajouter à la boutique", tr: "Biçim ve mağazaya ekleme rehberi", tw: "格式與如何新增至商店"), "\u{E70F}", &format!("run:{}", mods::HOWTO)));
+    }
 }
 
 /// The text as arithmetic (+ - * / % ^, parentheses, decimal point or comma), when it has at least one operator.
@@ -189,8 +195,9 @@ mod tests {
     #[test]
     fn store() {
         let acts = |q: &str| answers(q, &[], Vec::new).iter().filter_map(|r| split(r).map(|x| x.3.to_string())).collect::<Vec<_>>();
-        assert_eq!(acts("mods")[0], "store");
-        assert_eq!(acts("магазин")[0], "store");
+        // WinRust-Mod: the store is off, so "mods" leads to the local folder only
+        assert_eq!(acts("mods"), ["mods"]);
+        assert!(!acts("магазин").contains(&"store".to_string()));
         assert!(!acts("modem").contains(&"store".to_string()), "only the whole word opens the store");
         assert_eq!(store_act("moddel:v:a.rhai"), Some((false, true, "a.rhai")));
         assert_eq!(store_act("run:x"), None);

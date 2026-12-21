@@ -130,7 +130,6 @@ enum Op {
     HotPass, // asks for the hotspot's password
     UiLang, // the language of every WinRust program
     Look(u8), // a setting of the WinRust bar, see look.rs
-    WinRustAutoUpdate, // turns WinRust's scheduled auto-update on/off
     LiveScreen, // which display the video rows below act on
     LiveVolume,
     LiveSpeed,
@@ -155,8 +154,6 @@ enum Cmd {
     Vpn(ext::Vpn),
     CleanTemp,
     EmptyBin,
-    /// Check for a newer WinRust and install it now.
-    WinRustUpdate,
     /// The uninstall command and the program's icon (file, index).
     Uninstall(String, Option<(String, i32)>),
     BtPair(String),

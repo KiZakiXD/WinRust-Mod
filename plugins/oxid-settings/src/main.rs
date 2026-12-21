@@ -509,11 +509,13 @@ impl Glass {
                             cfg.recent = [0, 4, 6, 8][pick];
                         });
                         ui.caption(if cfg.recent == 0 { t!("Список идёт по алфавиту.", "The list runs from A to Z.") } else { t!("Сначала идут недавно установленные приложения (пока вы их не откроете), затем последние открытые. Остальные по алфавиту.", "Apps you just installed lead the list until you open them, then the ones you used last. The rest follows from A to Z.") });
-                        ui.separator();
-                        SettingsRow::new(t!("Магазин модов", "Mod store")).icon(Icon::Download, Color::PURPLE).show(ui, |ui| {
-                            ui.add(Toggle::new(&mut cfg.store));
-                        });
-                        ui.caption(t!("Строка магазина модов WinRust вверху меню Пуск. Требует поиск WinRust.", "A row for WinRust's mod store at the top of Start. It needs WinRust's search."));
+                        if winrust_common::mods::STORE_ENABLED {
+                            ui.separator();
+                            SettingsRow::new(t!("Магазин модов", "Mod store")).icon(Icon::Download, Color::PURPLE).show(ui, |ui| {
+                                ui.add(Toggle::new(&mut cfg.store));
+                            });
+                            ui.caption(t!("Строка магазина модов WinRust вверху меню Пуск. Требует поиск WinRust.", "A row for WinRust's mod store at the top of Start. It needs WinRust's search."));
+                        }
                     });
                     section(ui, t!("Боковой список", "Side list"), |ui| {
                         ui.spacing = 4.0;
