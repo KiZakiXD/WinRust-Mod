@@ -8,6 +8,9 @@
 //   dns        ad and tracker domains blocked in the hosts file
 //   background Store apps kept out of the background, no peer-to-peer update sharing, startup apps without Explorer's delay
 //   vbs        virtualization-based security and memory integrity off (opt-in: faster games, weaker protection; after a reboot)
+// debloat apps                 list curated bloatware that is actually installed (nothing removed)
+// debloat apps --apply         tick apps by number, confirm the exact names, remove via the official uninstaller;
+//                              journaled to removed-apps.txt; Lenovo Vantage/Edge/drivers/runtimes are never offered
 // debloat --status <group>     prints on/off; exit code 0 = applied (its undo file exists)
 //
 // Only reversible things. Not touched on purpose: Windows Update, Print Spooler, Xbox/Game services, SysMain, installed apps,
@@ -21,6 +24,8 @@ use std::{
     process::Command,
 };
 use winrust_common::{reg, t, tf, tweaks::{bg_regs, ntfs_regs, vbs_regs}};
+
+mod apps;
 
 // (service, what it is for). A function, not a `const`: `t!` needs the language at run time.
 fn services() -> Vec<(&'static str, &'static str)> {
@@ -152,6 +157,7 @@ enum Group {
     Dns,
     Background,
     Vbs,
+    Apps,
 }
 
 impl Group {
@@ -163,6 +169,7 @@ impl Group {
             "dns" => Group::Dns,
             "background" => Group::Background,
             "vbs" => Group::Vbs,
+            "apps" => Group::Apps,
             _ => return None,
         })
     }
@@ -175,6 +182,7 @@ impl Group {
             Group::Dns => "undo-dns.txt",
             Group::Background => "undo-background.txt",
             Group::Vbs => "undo-vbs.txt",
+            Group::Apps => "removed-apps.txt",
         }
     }
 }
@@ -633,6 +641,7 @@ fn apply(g: Group) -> Result<(), String> {
         Group::Dns => apply_dns(&mut log)?,
         Group::Background => apply_regs(&bg_regs(), &mut log)?,
         Group::Vbs => apply_regs(&vbs_regs(), &mut log)?,
+        Group::Apps => 0, // handled in main: interactive, journaled, no undo file
     }))();
     drop(log);
     // nothing was changed (all skipped, or an error before the first change): no undo file, so the group does not show as applied
@@ -820,13 +829,15 @@ fn main() {
         Some(g) => match Group::parse(g) {
             Some(g) => g,
             None => {
-                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs）", es: "grupo desconocido '{g}' (updaters, defender, ntfs, dns, background, vbs)", de: "unbekannte Gruppe '{g}' (updaters, defender, ntfs, dns, background, vbs)", fr: "groupe inconnu '{g}' (updaters, defender, ntfs, dns, background, vbs)", tr: "'{g}' grubu bilinmiyor (updaters, defender, ntfs, dns, background, vbs)"));
+                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs, apps)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs, apps)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs, apps)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs）", es: "grupo desconocido '{g}' (updaters, defender, ntfs, dns, background, vbs, apps)", de: "unbekannte Gruppe '{g}' (updaters, defender, ntfs, dns, background, vbs, apps)", fr: "groupe inconnu '{g}' (updaters, defender, ntfs, dns, background, vbs, apps)", tr: "'{g}' grubu bilinmiyor (updaters, defender, ntfs, dns, background, vbs, apps)"));
                 std::process::exit(2);
             }
         },
     };
     let has = |f: &str| args.iter().any(|a| a == f);
-    let r = if has("--status") {
+    let r = if group == Group::Apps {
+        apps::apps(has("--apply"))
+    } else if has("--status") {
         let on = undo_path(group).is_file();
         println!("{}", if on { t!("включено", "on", ja: "オン", pt: "ligado", zh: "开", es: "activado", de: "an", fr: "activé", tr: "açık", tw: "開啟") } else { t!("выключено", "off", ja: "オフ", pt: "desligado", zh: "关", es: "desactivado", de: "aus", fr: "désactivé", tr: "kapalı", tw: "關閉") });
         std::process::exit(!on as i32);

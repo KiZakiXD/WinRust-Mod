@@ -11,6 +11,12 @@ machine, nothing more.
 cherry-picked from pull requests the maintainer closed without merging
 (original authors kept), plus Mod changes:
 
+- Bloatware clean-up (`debloat apps`): a curated list (trial antivirus,
+  OneDrive, promoted games/apps, Lenovo Now/Welcome) shown only when
+  actually installed, ticked by hand, confirmed by exact name, removed
+  through the official uninstaller and journaled to
+  `%ProgramData%\winrust-debloat\removed-apps.txt` for later reinstall.
+  Lenovo Vantage, Edge/WebView2, drivers and runtimes are never offered.
 - Dangerous-bug fixes first: cross-volume move, hosts debloat,
   `update all` purge/debloat, End process, watchdog.
 - Network auto-update off, mod store off, screenshot upload removed,
