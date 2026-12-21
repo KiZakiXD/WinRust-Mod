@@ -96,9 +96,7 @@ pub(crate) enum Btn {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind { Track = 1, System = 2, Note = 3, Alarm = 4 }
 struct Hud {
-    glyph: &'static str,
     text: String,
-    body: String, // a notification's line under its app (empty otherwise)
     level: i32,
     until: u64,
     dur: u64,
@@ -185,7 +183,7 @@ impl State {
         if level >= 0 && self.hud.as_ref().is_none_or(|h| h.level < 0) { self.hud_level = level as f32; }
         if kind == Kind::Note { (self.note_app, self.note_body) = (text.clone(), body.clone()); }
         self.last_hud = Some((glyph, text.clone(), level, body.clone(), kind));
-        self.hud = Some(Hud { glyph, text, body, level, until: now() + ms, dur: ms, kind });
+        self.hud = Some(Hud { text, level, until: now() + ms, dur: ms, kind });
         self.dirty = true;
     }
 }
