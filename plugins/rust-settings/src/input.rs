@@ -106,7 +106,7 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
                 hotspot::set(!on, ping);
             }
         }
-        Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause => live::change(op),
+        Op::LiveScreen | Op::LiveVolume | Op::LiveSpeed | Op::LiveFit | Op::LivePause | Op::LiveBattery | Op::LiveMaxHeight | Op::LiveMaxFps => live::change(op),
         Op::FwDomain | Op::FwPrivate | Op::FwPublic | Op::SmartScreen | Op::Pua | Op::EdgeSmartScreen | Op::EdgePua | Op::Cfa | Op::MemoryIntegrity => security::toggle(op),
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },

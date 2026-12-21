@@ -11,6 +11,8 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "WinRustWallpaper";
 const VOLUMES: [u32; 5] = [0, 25, 50, 75, 100];
 const SPEEDS: [u32; 6] = [50, 75, 100, 125, 150, 200];
+const HEIGHTS: [u32; 4] = [0, 720, 1080, 1440];
+const FPS: [u32; 4] = [0, 24, 30, 60];
 /// What Media Foundation plays without extra codecs.
 const EXTS: [&str; 4] = ["mp4", "m4v", "mov", "wmv"];
 pub const FILTER: &str = "Video\0*.mp4;*.m4v;*.mov;*.wmv";
@@ -182,6 +184,9 @@ pub(super) fn change(op: Op) {
         Op::LiveSpeed => live.speed = after(&SPEEDS, live.speed),
         Op::LiveFit => live.fit = !live.fit,
         Op::LivePause => live.pause = !live.pause,
+        Op::LiveBattery => live.battery = (live.battery + 1) % 3,
+        Op::LiveMaxHeight => live.max_height_dc = after(&HEIGHTS, live.max_height_dc),
+        Op::LiveMaxFps => live.max_fps_dc = after(&FPS, live.max_fps_dc),
         _ => return,
     }
     let _ = live.save();
@@ -203,6 +208,25 @@ fn fit_text() -> String {
     }
 }
 fn pause_on() -> Option<bool> { Some(Live::load().pause) }
+fn battery_text() -> String {
+    match Live::load().battery {
+        0 => t!("Не учитывать питание", "Ignore power").into(),
+        2 => t!("Пауза от батареи", "Pause on battery").into(),
+        _ => t!("Пауза при экономии заряда", "Pause on Battery Saver").into(),
+    }
+}
+fn max_height_text() -> String {
+    match Live::load().max_height_dc {
+        0 => t!("Без предела", "No cap").into(),
+        h => format!("{h}p"),
+    }
+}
+fn max_fps_text() -> String {
+    match Live::load().max_fps_dc {
+        0 => t!("Без предела", "No cap").into(),
+        f => format!("{f} fps"),
+    }
+}
 
 /// The end of the Personalization page.
 pub(super) fn rows() -> Vec<Row> {
@@ -223,6 +247,9 @@ pub(super) fn rows() -> Vec<Row> {
         Row::Cycle(t!("Скорость", "Speed", ja: "速度", pt: "Velocidade", zh: "速度", es: "Velocidad", de: "Geschwindigkeit", fr: "Vitesse", tr: "Hız", tw: "速度", ko: "속도").into(), speed_text, Op::LiveSpeed),
         Row::Cycle(t!("Размещение", "Placement", ja: "表示方法", pt: "Ajuste", zh: "契合度", es: "Ajuste", de: "Anpassung", fr: "Ajustement", tr: "Yerleşim", tw: "顯示方式", ko: "맞춤 방식").into(), fit_text, Op::LiveFit),
         Row::Switch(t!("Пауза в играх и на весь экран", "Pause in games and fullscreen", ja: "ゲームと全画面表示中は一時停止", pt: "Pausar em jogos e tela cheia", zh: "游戏和全屏时暂停", es: "Pausar en juegos y pantalla completa", de: "Bei Spielen und Vollbild anhalten", fr: "Pause en jeu et en plein écran", tr: "Oyunlarda ve tam ekranda duraklat", tw: "遊戲與全螢幕時暫停", ko: "게임 및 전체 화면에서 일시 중지").into(), pause_on, Op::LivePause),
+        Row::Cycle(t!("Питание", "On battery", ja: "バッテリー時", pt: "Na bateria", zh: "使用电池时", es: "Con batería", de: "Im Akkubetrieb", fr: "Sur batterie", tr: "Pildeyken", tw: "使用電池時", ko: "배터리 사용 시").into(), battery_text, Op::LiveBattery),
+        Row::Cycle(t!("Предел высоты от батареи", "Battery height cap").into(), max_height_text, Op::LiveMaxHeight),
+        Row::Cycle(t!("Предел fps от батареи", "Battery fps cap").into(), max_fps_text, Op::LiveMaxFps),
         Row::Item(t!("Выключить живые обои", "Turn live wallpaper off", ja: "ライブ壁紙をオフにする", pt: "Desativar plano de fundo animado", zh: "关闭动态壁纸", es: "Desactivar el fondo animado", de: "Live-Hintergrund ausschalten", fr: "Désactiver le fond animé", tr: "Canlı duvar kâğıdını kapat", tw: "關閉動態桌布", ko: "라이브 배경 화면 끄기").into(), String::new(), Cmd::LiveOff),
     ]);
     rows.extend(videos.into_iter().map(|v| Row::Item(v.title.clone(), String::new(), Cmd::Video(v))));

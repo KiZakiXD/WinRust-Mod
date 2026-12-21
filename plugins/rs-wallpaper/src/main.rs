@@ -212,6 +212,28 @@ impl Surface {
         unsafe { self.engine.GetNativeVideoSize(Some(&mut vw), Some(&mut vh)).ok().map(|_| vh).filter(|&h| h > 0) }
     }
 
+    /// Native frame rate from the stream attributes, if the engine reports it.
+    /// None (not loaded, or the attribute is absent) never pauses anything:
+    /// a cap that cannot be read must not freeze a wallpaper it cannot judge.
+    fn native_fps(&self) -> Option<u32> {
+        unsafe {
+            let ex = self.engine.cast::<IMFMediaEngineEx>().ok()?;
+            for i in 0..ex.GetNumberOfStreams().ok()? {
+                let Ok(kind) = ex.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE) else { continue };
+                // only the video stream carries a frame rate worth capping; the
+                // attribute comes back as a GUID blob, anything else is not it
+                let is_video = kind.vt() == windows::Win32::System::Variant::VT_CLSID && !kind.Anonymous.Anonymous.Anonymous.puuid.is_null() && *kind.Anonymous.Anonymous.Anonymous.puuid == MFMediaType_Video;
+                if !is_video {
+                    continue;
+                }
+                let packed = u64::try_from(&ex.GetStreamAttribute(i, &MF_MT_FRAME_RATE).ok()?).ok()?;
+                let (num, den) = ((packed >> 32) as u32, packed as u32);
+                return (den > 0).then(|| (num + den / 2) / den).filter(|&f| f > 0);
+            }
+            None
+        }
+    }
+
     fn is_paused(&self) -> bool {
         unsafe { self.engine.IsPaused().as_bool() }
     }
@@ -313,7 +335,7 @@ fn main() -> windows_core::Result<()> {
                     let game = winrust_common::eco::game_on();
                     let rects = if locked || saver || dc || (live.pause && game) { vec![] } else { covering_rects() };
                     for s in &surfaces {
-                        let oversize = on_dc && live.max_height_dc > 0 && s.native_height().is_some_and(|h| h > live.max_height_dc);
+                        let oversize = on_dc && ((live.max_height_dc > 0 && s.native_height().is_some_and(|h| h > live.max_height_dc)) || (live.max_fps_dc > 0 && s.native_fps().is_some_and(|f| f > live.max_fps_dc)));
                         let hidden = live.pause && (game || coverage_pct(&rects, s.display.rect) >= 90);
                         s.pause(locked || saver || dc || oversize || hidden);
                     }

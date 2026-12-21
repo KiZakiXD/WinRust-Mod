@@ -9,6 +9,7 @@ pub struct Live {
     pub pause: bool, // stop while a fullscreen window or a game covers the screen
     pub battery: u32, // 0: ignore power; 1: pause on Battery Saver, speed capped at 100% on battery; 2: pause on battery
     pub max_height_dc: u32, // on battery, a video taller than this (native px) pauses instead of decoding; 0: no cap
+    pub max_fps_dc: u32, // on battery, a video faster than this (native fps, when the engine reports it) pauses; 0: no cap
     /// The video of every display without its own one ("" = none).
     pub video: String,
     /// (monitor key, video) of the displays with their own.
@@ -17,7 +18,7 @@ pub struct Live {
 
 impl Default for Live {
     fn default() -> Self {
-        Live { volume: 0, speed: 100, fit: false, pause: true, battery: 1, max_height_dc: 0, video: String::new(), per: vec![] }
+        Live { volume: 0, speed: 100, fit: false, pause: true, battery: 1, max_height_dc: 0, max_fps_dc: 0, video: String::new(), per: vec![] }
     }
 }
 
@@ -32,6 +33,7 @@ impl Live {
                 "pause" => l.pause = v == "1",
                 "battery" => l.battery = v.parse().map_or(l.battery, |n: u32| n.min(2)),
                 "max_height_dc" => l.max_height_dc = v.parse().unwrap_or(l.max_height_dc),
+                "max_fps_dc" => l.max_fps_dc = v.parse().map_or(l.max_fps_dc, |n: u32| n.min(240)),
                 "video" => l.video = v.into(),
                 // a device path holds no tab
                 "monitor" => l.per.extend(v.split_once('\t').map(|(m, p)| (m.into(), p.into()))),
@@ -43,7 +45,7 @@ impl Live {
 
     pub fn text(&self) -> String {
         let per: String = self.per.iter().map(|(m, v)| format!("monitor={m}\t{v}\n")).collect();
-        format!("volume={}\nspeed={}\nfit={}\npause={}\nbattery={}\nmax_height_dc={}\nvideo={}\n{per}", self.volume, self.speed, self.fit as u8, self.pause as u8, self.battery, self.max_height_dc, self.video)
+        format!("volume={}\nspeed={}\nfit={}\npause={}\nbattery={}\nmax_height_dc={}\nmax_fps_dc={}\nvideo={}\n{per}", self.volume, self.speed, self.fit as u8, self.pause as u8, self.battery, self.max_height_dc, self.max_fps_dc, self.video)
     }
 
     /// The video for the display `monitor`, if it has one.
@@ -138,7 +140,7 @@ mod tests {
 
     #[test]
     fn settings_survive_the_file() {
-        let mut l = Live { volume: 50, fit: true, ..Live::default() };
+        let mut l = Live { volume: 50, fit: true, battery: 2, max_height_dc: 720, max_fps_dc: 24, ..Live::default() };
         l.set_video(None, r"C:\a = b.mp4");
         l.set_video(Some(r"\\?\DISPLAY#A"), r"C:\c.mp4");
         assert_eq!(Live::parse(&l.text()), l);
@@ -149,6 +151,8 @@ mod tests {
         assert_eq!(Live::parse("volume=900\nspeed=x\n"), Live { volume: 100, ..Live::default() });
         assert_eq!(Live::parse("video=C:\\a.mp4\n").battery, 1, "an old config gets the saver guard");
         assert_eq!(Live::parse("battery=9\nmax_height_dc=x\n"), Live { battery: 2, ..Live::default() });
+        assert_eq!(Live::parse("max_fps_dc=999\n").max_fps_dc, 240);
+        assert_eq!(Live::parse("video=C:\\a.mp4\n").max_fps_dc, 0, "an old config has no fps cap");
     }
 
     #[test]
