@@ -18,6 +18,12 @@ const KEY: &str = include_str!("../../update-key.pub");
 pub(crate) const BASE: &str = "https://github.com/The-Rustceeans/WinRust/releases";
 const TASK: &str = "WinRust-update";
 
+/// WinRust-Mod: network updates stay off until BASE and update-key.pub point at
+/// the Mod's own releases and signing key. Flipping this alone would let the
+/// upstream release overwrite the Mod. Local `autoupdate apply` (embedded
+/// plugins from a manually installed WinRust.exe) is not gated by this.
+const NETWORK_UPDATE_ENABLED: bool = false;
+
 /// Process-wide lock so overlapping manual and scheduled runs never race on staging files.
 struct UpdateLock(HANDLE);
 
@@ -130,7 +136,7 @@ pub(crate) fn autoupdate_apply() -> Result<String, String> {
 /// `autoupdate`: one check. Each file is on its own: a failed download leaves the others updated and itself as it was.
 /// `now`: a person asked, so the switch that turns the daily check off does not apply.
 pub(crate) fn autoupdate(now: bool) -> Result<String, String> {
-    if !now && !autoupdate_enabled() {
+    if !NETWORK_UPDATE_ENABLED || (!now && !autoupdate_enabled()) {
         return Ok(t!("автообновление отключено", "autoupdate: disabled", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用").into());
     }
     let Some(_lock) = UpdateLock::acquire() else {
@@ -219,6 +225,9 @@ pub(crate) fn current() -> &'static str {
 
 /// Asks GitHub for the latest signed manifest (only to compare versions, nothing is installed); remembers a newer one in `NEWER`.
 pub(crate) fn look_for_update() -> Option<String> {
+    if !NETWORK_UPDATE_ENABLED {
+        return None; // no upstream version banner in the Mod
+    }
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let work = env::temp_dir().join(format!("winrust-vercheck-{}-{nonce}", std::process::id()));
     fs::create_dir(&work).ok()?;
@@ -248,6 +257,11 @@ pub(crate) fn updater_sync() {
 
 /// Turns automatic updates on or off: persists `AutoUpdate` in HKLM and enables or disables the scheduled task.
 pub(crate) fn set_autoupdate(on: bool) -> Result<String, String> {
+    if on && !NETWORK_UPDATE_ENABLED {
+        // Refuse instead of persisting AutoUpdate=1: a stored 1 would silently
+        // arm the SYSTEM task the day NETWORK_UPDATE_ENABLED flips.
+        return Ok(t!("автообновление отключено", "automatic updates disabled", ja: "自動更新は無効です", pt: "atualizações automáticas desativadas", zh: "自动更新已禁用").to_string());
+    }
     run("reg", &["add", ARP, "/v", "AutoUpdate", "/t", "REG_DWORD", "/d", if on { "1" } else { "0" }, "/f"])?;
     if on {
         enable()?;
@@ -284,7 +298,15 @@ fn enable() -> Result<(), String> {
         soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”", es: "no hay entrada en Aplicaciones instaladas", de: "kein Eintrag unter „Installierte Apps“", fr: "aucune entrée dans les applications installées", tr: "Yüklü uygulamalar listesinde kayıt yok", tw: "「已安裝的應用程式」中沒有項目"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
     }
     if !autoupdate_enabled() {
-        let _ = crate::task::set_enabled(TASK, false);
+        let _ = crate::task::delete(TASK);
+        return Ok(());
+    }
+    if !NETWORK_UPDATE_ENABLED {
+        // Migration: an upstream install (or an older Mod build) may already
+        // have the SYSTEM task registered and AutoUpdate=1 stored. Remove the
+        // task outright; the ARP entry and installer copy above stay, so
+        // Settings > Apps > Uninstall keeps working.
+        let _ = crate::task::delete(TASK);
         return Ok(());
     }
     // SYSTEM: writes Program Files without asking. At boot (after 5 min: the network is up) and daily at a random time.

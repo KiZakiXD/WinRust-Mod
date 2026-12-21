@@ -42,9 +42,11 @@ pub fn installed_version() -> Option<String> {
     installed_version_in(&home(), arp.as_deref())
 }
 
-/// Whether automatic updates are enabled (`HKLM\...\Uninstall\WinRust\AutoUpdate != 0`). Defaults to `true` when missing.
+/// Whether automatic updates are enabled (`HKLM\...\Uninstall\WinRust\AutoUpdate == 1`).
+/// WinRust-Mod: defaults to `false` when missing — the upstream default (on) would
+/// register the SYSTEM update task on first install.
 pub fn autoupdate_enabled() -> bool {
-    crate::reg::get_dword(ARP_KEY, "AutoUpdate") != Some(0)
+    crate::reg::get_dword(ARP_KEY, "AutoUpdate") == Some(1)
 }
 
 /// `Some(enabled)` when `WinRust.exe` is installed under `%ProgramFiles%\WinRust`, or `None` when not installed.
