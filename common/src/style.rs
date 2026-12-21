@@ -327,6 +327,7 @@ pub fn reload() {
     DOCK_APPS.invalidate();
     COLORS.invalidate();
     CUSTOM_FONT.invalidate();
+    *WINDOWS_FACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reload_manual_style();
     if windows_looks::reload() {
         COLORS.invalidate();
@@ -1261,22 +1262,42 @@ pub fn set_custom_ui_font(face: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The proportional UI font: explicit WinRust Settings font, else a user's `FontSubstitutes["Segoe UI"]` override,
-/// else Windows 11's Segoe UI Variable where it is installed, else Segoe UI.
+// The message font is a per-user setting. Changing it via SPI_SETNONCLIENTMETRICS does not
+// create a machine-wide FontSubstitutes entry. Keep the Win32 call out of the paint path.
+static WINDOWS_FACE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn message_face(name: &[u16]) -> Option<String> {
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let name = String::from_utf16(&name[..end]).ok()?;
+    let face = name.trim();
+    // A vertical CJK face would rotate horizontal labels.
+    (!face.is_empty() && !face.starts_with('@')).then(|| face.to_owned())
+}
+
+fn windows_message_face() -> Option<&'static str> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW};
+    let size = size_of::<NONCLIENTMETRICSW>() as u32;
+    let mut metrics = NONCLIENTMETRICSW { cbSize: size, ..Default::default() };
+    if unsafe { SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, size, (&raw mut metrics).cast(), 0) } == 0 {
+        return None;
+    }
+    message_face(&metrics.lfMessageFont.lfFaceName).as_deref().map(intern_face)
+}
+
+fn windows_face() -> &'static str {
+    let mut face = WINDOWS_FACE.lock().unwrap_or_else(|e| e.into_inner());
+    face.get_or_insert_with(|| system_font_substitute().or_else(windows_message_face).unwrap_or("Segoe UI"))
+}
+
+/// Keep explicit WinRust and FontSubstitutes overrides. Use the Windows message font otherwise,
+/// retaining the variable face on Windows 11 for the stock Segoe UI setting.
 pub fn sans_face() -> &'static str {
     if let Some(custom) = custom_ui_font() {
         return intern_face(&custom);
     }
-    static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
-    F.get_or_init(|| {
-        if let Some(sub) = system_font_substitute() {
-            sub
-        } else if font_file("SegUIVar.ttf") {
-            "Segoe UI Variable Text"
-        } else {
-            "Segoe UI"
-        }
-    })
+    static VARIABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let face = windows_face();
+    if face.eq_ignore_ascii_case("Segoe UI") && *VARIABLE.get_or_init(|| font_file("SegUIVar.ttf")) { "Segoe UI Variable Text" } else { face }
 }
 
 /// The macOS style's font: explicit WinRust Settings font when `font == 3` ("Other"), else Inter (the open-source
@@ -1288,7 +1309,7 @@ pub fn mac_face() -> &'static str {
     match glass_cfg().font {
         1 if font_file("SegUIVar.ttf") => return "Segoe UI Variable Text",
         1 => return sans_face(),
-        2 => return system_font_substitute().unwrap_or("Segoe UI"),
+        2 => return windows_face(),
         _ => {}
     }
     if let Some(sub) = system_font_substitute() {
@@ -1593,6 +1614,16 @@ mod tests {
         assert!(is_writable_in(Some(&dir), "test-flag.txt"));
         assert!(!is_writable_in(None, "test-flag.txt"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_face_reads_horizontal_logfont_names_up_to_the_first_nul() {
+        let face = |s: &str| message_face(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(face("DejaVu Sans Mono\0old name").as_deref(), Some("DejaVu Sans Mono"));
+        assert_eq!(face("微软雅黑").as_deref(), Some("微软雅黑"));
+        assert_eq!(face("@微软雅黑"), None);
+        assert_eq!(face(" \0stale"), None);
+        assert_eq!(message_face(&[0xd800, 0]), None);
     }
 
     #[test]

@@ -2492,7 +2492,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         if !desk() && m == WM_ACTIVATE {
             if (wp & 0xffff) != WA_INACTIVE as usize { ui::nav_refresh_pins(); } else { ui::dismiss_tip(); }
         }
-        let style_changed = m == winrust_common::style::msg();
+        // Explorer can run without topbar. Desktop labels have a separate Windows font.
+        let style_changed = m == winrust_common::style::msg()
+            || (m == WM_SETTINGCHANGE && (wp == SPI_SETNONCLIENTMETRICS as usize || (desk() && wp == SPI_SETICONTITLELOGFONT as usize)));
         let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
             && winrust_common::style::refresh_windows_look();
         if style_changed || windows_changed {

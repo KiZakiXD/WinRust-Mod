@@ -621,7 +621,7 @@ unsafe fn hit(h: HWND, lp: LPARAM) -> usize {
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let style_changed = m == winrust_common::style::msg();
+    let style_changed = m == winrust_common::style::msg() || (m == WM_SETTINGCHANGE && wp == SPI_SETNONCLIENTMETRICS as usize);
     let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
         && winrust_common::style::refresh_windows_look();
     if style_changed || windows_changed {

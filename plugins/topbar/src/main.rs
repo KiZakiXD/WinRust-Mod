@@ -851,7 +851,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         hist::invalidate();
         return 0;
     }
-    if msg == WM_SETTINGCHANGE { clear_clock_date(); } // regional formats can change during the day
+    if msg == WM_SETTINGCHANGE {
+        clear_clock_date(); // regional formats can change during the day
+        // Send the usual style notification once, so open plugins also rebuild their text fonts.
+        if wp == SPI_SETNONCLIENTMETRICS as usize && BAR.load(Relaxed) == hwnd as isize {
+            i18n::style::broadcast();
+        }
+    }
     if (msg == WM_THEMECHANGED || (msg == WM_SETTINGCHANGE && wp == 0)) && i18n::style::refresh_windows_look() {
         // A saved look can change the bar's shape and opacity too, not just its RGB palette.
         if BAR.load(Relaxed) != 0 { relook(true); }
