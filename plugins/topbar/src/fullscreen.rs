@@ -307,10 +307,14 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     let delay = if mac_cov { 250 } else { match opt(Opt::HideDelay) { 0 if mac_dock() => 500, 0 => 2000, ms => ms as u64 } }; // #321
     if mac_dock() && !vert() && !at_top() {
         let watch = !fs && hides;
-        if watch && !EDGE.get().0 {
-            SetTimer(hwnd, 44, 20, None);
+        thread_local! { static EDGE_MS: Cell<u32> = const { Cell::new(0) }; }
+        let edge_ms = i18n::power::edge_ms(i18n::power::profile());
+        if watch && (!EDGE.get().0 || EDGE_MS.get() != edge_ms) {
+            SetTimer(hwnd, 44, edge_ms, None);
+            EDGE_MS.set(edge_ms);
         } else if !watch && EDGE.get().0 {
             KillTimer(hwnd, 44);
+            EDGE_MS.set(0);
         }
         EDGE.set((watch, delay));
     } else if EDGE.get().0 {
@@ -334,12 +338,20 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
     let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
-    if FS_POLL.replace(poll) != poll {
-        if poll {
-            SetTimer(hwnd, 3, 250, None);
-        } else {
-            KillTimer(hwnd, 3);
+    thread_local! { static FS_MS: Cell<u32> = const { Cell::new(250) }; }
+    let fs_ms = i18n::power::fs_ms(i18n::power::profile());
+    if poll {
+        if let Some(ms) = fs_ms {
+            if !FS_POLL.get() || FS_MS.get() != ms {
+                SetTimer(hwnd, 3, ms, None);
+                FS_MS.set(ms);
+            }
+            FS_POLL.set(true);
+        } else if FS_POLL.replace(false) {
+            KillTimer(hwnd, 3); // Hemat: the 1 s tick and window events call this
         }
+    } else if FS_POLL.replace(false) {
+        KillTimer(hwnd, 3);
     }
 }
 

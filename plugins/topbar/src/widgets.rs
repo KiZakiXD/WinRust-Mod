@@ -240,8 +240,32 @@ fn texts() -> Vec<String> {
     v
 }
 
-/// Once a second: true when a widget's text changed.
+/// Called on the 1 s tick: true when a widget's text changed. The reads
+/// themselves follow the power profile (Seimbang every 5 s, Hemat never:
+/// built-in and mod pills alike are cleared once and stay gone).
 pub(crate) fn poll() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let period = i18n::power::widget_period(i18n::power::profile()) as u64;
+    if period == 0 {
+        LAST.store(0, Relaxed);
+        let own = std::mem::take(&mut *OWN.lock().unwrap());
+        let mods = std::mem::take(&mut *TEXTS.lock().unwrap());
+        return !own.is_empty() || !mods.is_empty();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if now.saturating_sub(LAST.load(Relaxed)) < period {
+        return false;
+    }
+    LAST.store(now, Relaxed);
+    poll_now()
+}
+
+/// A settings toggle asks at once, whatever the profile's period is.
+pub(crate) fn poll_now() -> bool {
+    if i18n::power::hemat() {
+        return poll();
+    }
     let (new, meter_changed) = own();
     let changed = std::mem::replace(&mut *OWN.lock().unwrap(), new.clone()) != new;
     poll_mods() | changed | meter_changed

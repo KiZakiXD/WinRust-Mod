@@ -32,6 +32,12 @@ cherry-picked from pull requests the maintainer closed without merging
   the whole install.
 - After sleep, the bar, island, desktop and live wallpaper repaint and
   re-fit themselves.
+- Lord look preset (Bar settings → Saved looks): one click for a dark
+  glass dock at the bottom, big colour icons and CPU/RAM/network pills
+  in the dock; a second click puts your old look back exactly. The
+  power profile still gates the costly parts — Seimbang reads widgets
+  and re-bakes glass every five seconds, Hemat draws solid and lets
+  the widgets sleep.
 
 Discord and other Electron/.NET apps keep running as usual; only the
 shell is replaced. Upstream license (MIT OR Apache-2.0) is unchanged.

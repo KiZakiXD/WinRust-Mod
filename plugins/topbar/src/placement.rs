@@ -89,7 +89,9 @@ pub(crate) unsafe fn mac_glass(hwnd: HWND) {
         let square: i32 = 1;
         DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
         liquid::adopt(hwnd);
-        liquid::warm();
+        if !i18n::power::hemat() && i18n::style::glass_cfg().liquid {
+            liquid::warm(); // Hemat draws flat: no GPU worker to wake
+        }
     } else if !GetPropW(hwnd, wide("liquid").as_ptr()).is_null() {
         liquid::release(hwnd);
         settings::apply_opacity(hwnd);

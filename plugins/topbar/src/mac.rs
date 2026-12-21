@@ -463,7 +463,7 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
     thread_local! { static AGE: Cell<u32> = const { Cell::new(0) }; }
     let age = AGE.get() + 1;
     AGE.set(age);
-    let every = i18n::style::glass_cfg().look as u32;
+    let every = i18n::power::look_secs(i18n::power::profile(), i18n::style::glass_cfg().look);
     if over && every > 0 && age.is_multiple_of(every) && HOT.get() == NONE && !fly::any_open() {
         liquid::refresh(hwnd);
         InvalidateRect(hwnd, null(), 0);
@@ -474,7 +474,7 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
         thread_local! { static N: Cell<u32> = const { Cell::new(0) }; }
         let n = N.get();
         N.set(n + 1);
-        if n % 5 == 1 {
+        if n % i18n::power::bell_period(i18n::power::profile()) == 1 {
             notif::refresh();
         }
         let count = notif::LIST.lock().map(|l| l.as_ref().map_or(0, |v| v.len())).unwrap_or(0);
@@ -483,7 +483,7 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
         }
     }
     let (was, was_at) = UNDER.replace((over, at));
-    if over != was || (over && at != was_at) {
+    if (over != was || (over && at != was_at)) && !i18n::power::hemat() {
         liquid::refresh(hwnd);
         InvalidateRect(hwnd, null(), 0);
     }

@@ -168,6 +168,40 @@ fn profile_packed() -> (ProfileMode, Profile) {
     (mode, eff)
 }
 
+/// How often the glass may look behind itself again, seconds (0 = only on a
+/// window change). Hemat never looks (the surface is solid anyway), Seimbang
+/// stretches any shorter setting to five seconds, Estetik keeps the setting.
+/// A setting of 0 stays 0 in every profile.
+pub fn look_secs(profile: Profile, setting: u8) -> u32 {
+    match profile {
+        Profile::Hemat => 0,
+        Profile::Seimbang if setting > 0 => (setting as u32).max(5),
+        _ => setting as u32,
+    }
+}
+
+/// Seconds between built-in widget reads (0 = off, Hemat). Seimbang reads a
+/// fifth as often; the values are then averages over that span.
+pub fn widget_period(profile: Profile) -> u32 {
+    match profile { Profile::Hemat => 0, Profile::Seimbang => 5, Profile::Estetik => 1 }
+}
+
+/// Milliseconds between pointer checks at the screen edge while the dock can hide.
+pub fn edge_ms(profile: Profile) -> u32 {
+    match profile { Profile::Hemat => 100, Profile::Seimbang => 50, Profile::Estetik => 20 }
+}
+
+/// Milliseconds between fullscreen/dock-cover checks; None = the 1 s tick and
+/// window events are enough (Hemat).
+pub fn fs_ms(profile: Profile) -> Option<u32> {
+    match profile { Profile::Hemat => None, Profile::Seimbang => Some(500), Profile::Estetik => Some(250) }
+}
+
+/// Seconds between notification-count reads for the dock bell.
+pub fn bell_period(profile: Profile) -> u32 {
+    match profile { Profile::Hemat => 30, Profile::Seimbang => 10, Profile::Estetik => 5 }
+}
+
 pub fn profile_mode() -> ProfileMode { profile_packed().0 }
 pub fn profile() -> Profile { profile_packed().1 }
 pub fn hemat() -> bool { profile() == Profile::Hemat }
@@ -237,6 +271,15 @@ mod tests {
         assert_eq!(parse_profile("mode=hemat\n"), ProfileMode::Hemat);
         assert_eq!(parse_profile("junk\nmode=banana\n"), ProfileMode::Auto);
         assert_eq!(parse_profile(""), ProfileMode::Auto);
+        assert_eq!(look_secs(Profile::Hemat, 2), 0);
+        assert_eq!(look_secs(Profile::Seimbang, 2), 5);
+        assert_eq!(look_secs(Profile::Seimbang, 0), 0);
+        assert_eq!(look_secs(Profile::Estetik, 2), 2);
+        assert_eq!(widget_period(Profile::Hemat), 0);
+        assert_eq!(widget_period(Profile::Seimbang), 5);
+        assert_eq!(edge_ms(Profile::Hemat), 100);
+        assert_eq!(fs_ms(Profile::Hemat), None);
+        assert_eq!(fs_ms(Profile::Seimbang), Some(500));
     }
 
     #[test]

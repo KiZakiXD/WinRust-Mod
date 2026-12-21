@@ -586,6 +586,108 @@ unsafe fn shot_rows() -> Vec<Row> {
     v
 }
 
+
+/// The Lord look preset: a dark glass dock at the bottom with big colour icons
+/// and the CPU/RAM/network pills in it, inspired by a friend's LordOS desktop.
+/// One click applies it, the next click puts back exactly what was there
+/// (snapshot below), because a saved look alone cannot carry side, glass and
+/// widget choices. No assets or branding are copied; every value is an
+/// existing Oxid/bar setting, and the power profile still gates the costly
+/// parts (Hemat: solid surface, no widget reads).
+fn lord_glass(cfg: i18n::style::GlassCfg) -> i18n::style::GlassCfg {
+    i18n::style::GlassCfg {
+        liquid: true, tint: 35, clarity: 35, appearance: 1, search: 2,
+        icon: 35, dock: 44, dots: true, seconds: false, font: 0, round: 70, look: 5,
+        ..cfg
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct LordUndo {
+    style: i18n::style::Style,
+    colors: [u32; 7],
+    opacity: u8,
+    side: i18n::style::Side,
+    autohide: i18n::style::AutoHide,
+    glass: i18n::style::GlassCfg,
+    widgets: [u32; 4], // cpu, memory, network, compact
+}
+
+fn lord_undo_file() -> PathBuf {
+    appdata_file("topbar-lord-undo.txt")
+}
+
+fn lord_undo_text(u: &LordUndo) -> String {
+    let colors = u.colors.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(",");
+    let side = match u.side { i18n::style::Side::Bottom => "bottom", i18n::style::Side::Top => "top", i18n::style::Side::Left => "left", i18n::style::Side::Right => "right" };
+    let hide = match u.autohide { i18n::style::AutoHide::Off => "off", i18n::style::AutoHide::Smart => "smart", i18n::style::AutoHide::Always => "always" };
+    let glass = i18n::style::glass_text(&u.glass).lines().map(|l| format!("glass.{l}\n")).collect::<String>();
+    format!("style={}\ncolors={colors}\nopacity={}\nside={side}\nautohide={hide}\nwidgets={},{},{},{}\n{glass}", u.style.name(), u.opacity, u.widgets[0], u.widgets[1], u.widgets[2], u.widgets[3])
+}
+
+fn lord_undo_parse(text: &str) -> Option<LordUndo> {
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('='))).map(str::trim);
+    let mut colors = [u32::MAX; 7];
+    for (i, c) in get("colors")?.split(',').enumerate().take(7) {
+        colors[i] = u32::from_str_radix(c.trim(), 16).ok()?;
+    }
+    let w: Vec<u32> = get("widgets")?.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let glass = text.lines().filter_map(|l| l.strip_prefix("glass.")).collect::<Vec<_>>().join("\n");
+    Some(LordUndo {
+        style: i18n::style::Style::parse(get("style")?),
+        colors,
+        opacity: get("opacity")?.parse().ok()?,
+        side: match get("side")? { "top" => i18n::style::Side::Top, "left" => i18n::style::Side::Left, "right" => i18n::style::Side::Right, _ => i18n::style::Side::Bottom },
+        autohide: match get("autohide")? { "smart" => i18n::style::AutoHide::Smart, "always" => i18n::style::AutoHide::Always, _ => i18n::style::AutoHide::Off },
+        glass: i18n::style::parse_glass(&glass),
+        widgets: [*w.first()?, *w.get(1)?, *w.get(2)?, *w.get(3)?],
+    })
+}
+
+fn lord_snapshot() -> LordUndo {
+    let now = i18n::style::Theme::current("");
+    LordUndo {
+        style: now.style, colors: now.colors, opacity: now.opacity,
+        side: i18n::style::side(), autohide: i18n::style::autohide_mode(), glass: i18n::style::glass_cfg(),
+        widgets: [crate::opt(Opt::CpuWidget), crate::opt(Opt::MemWidget), crate::opt(Opt::NetWidget), crate::opt(Opt::CompactStats)],
+    }
+}
+
+unsafe fn lord_toggle() {
+    use i18n::style::{self as st, Side, Style};
+    if let Ok(text) = std::fs::read_to_string(lord_undo_file()) {
+        if let Some(u) = lord_undo_parse(&text) {
+            st::set_side(u.side);
+            st::set_autohide_mode(u.autohide);
+            let _ = st::save_glass(&u.glass);
+            crate::set_opt(Opt::CpuWidget, u.widgets[0]);
+            crate::set_opt(Opt::MemWidget, u.widgets[1]);
+            crate::set_opt(Opt::NetWidget, u.widgets[2]);
+            crate::set_opt(Opt::CompactStats, u.widgets[3]);
+            st::Theme { name: String::new(), style: u.style, colors: u.colors, opacity: u.opacity }.apply();
+            let _ = std::fs::remove_file(lord_undo_file());
+            crate::widgets::poll_now();
+            relook(true);
+            return;
+        }
+    }
+    // snapshot first: without it the preset would eat the user's colours
+    if std::fs::write(lord_undo_file(), lord_undo_text(&lord_snapshot())).is_err() {
+        return;
+    }
+    st::set_side(Side::Bottom);
+    st::set_autohide_mode(st::AutoHide::Off);
+    let _ = st::save_glass(&lord_glass(st::glass_cfg()));
+    st::reset_custom(); // the Oxid palette itself, opacity back to 100
+    crate::set_opt(Opt::CpuWidget, 1);
+    crate::set_opt(Opt::MemWidget, 1);
+    crate::set_opt(Opt::NetWidget, 1);
+    crate::set_opt(Opt::CompactStats, 1);
+    st::set_style(Style::Mac); // last: its broadcast repaints everything in the final state
+    crate::widgets::poll_now();
+    relook(true);
+}
+
 /// The rows of section `s`, with what each one does.
 unsafe fn rows(s: usize) -> Vec<Row> {
     use i18n::style::{self as st, ALL, PALS, Side, Theme};
@@ -634,7 +736,15 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         1 => {
             let list = st::themes();
             let now = Theme::current("");
-            let mut v = vec![head(if list.is_empty() { t!("Пока пусто: настройте вид и сохраните", "None yet: set up a look and save it", ja: "まだありません: 外観を設定して保存してください", pt: "Nenhum ainda: monte uma aparência e salve", zh: "暂无：设置好外观后保存", es: "Ninguna todavía: crea una apariencia y guárdala", de: "Noch keine: Gestalten Sie ein Design und speichern Sie es", fr: "Aucune pour le moment : configurez une apparence et enregistrez-la", tr: "Henüz yok: bir görünüm ayarla ve kaydet", tw: "尚無外觀：設定好外觀後即可儲存", ko: "저장된 모양이 없습니다. 모양을 설정한 뒤 저장하세요.") } else { t!("Мои виды", "My looks", ja: "マイ外観", pt: "Minhas aparências", zh: "我的外观", es: "Mis aspectos", de: "Meine Designs", fr: "Mes apparences", tr: "Görünümlerim", tw: "我的外觀", ko: "내 모양") })];
+            let lord_on = lord_undo_file().exists();
+            let mut v = vec![
+                head(t!("Пресет", "Preset", ja: "プリセット", pt: "Predefinição", zh: "预设")),
+                radio("Lord look", lord_on, || unsafe { lord_toggle() }).swatch(PALS[ALL.iter().position(|&s| s == st::Style::Mac).unwrap_or(0)].accent).hint(if lord_on {
+                    t!("Нажмите ещё раз: вернуть прежний вид", "Click again to put your old look back", ja: "もう一度クリックで元の外観に戻ります", pt: "Clique de novo para voltar à aparência anterior", zh: "再次点击可恢复之前的样子")
+                } else {
+                    t!("Тёмный стеклянный док снизу, крупные значки, CPU/RAM/сеть в доке. В Hemat виджеты спят", "Dark glass dock at the bottom, big icons, CPU/RAM/network pills in the dock. Widgets sleep in Hemat", ja: "下部のダークガラスドック、大きなアイコン、CPU/RAM/ネットワーク表示。Hemat ではウィジェットは休止", pt: "Dock de vidro escuro embaixo, ícones grandes, CPU/RAM/rede no dock. No Hemat os widgets dormem", zh: "底部深色玻璃 Dock、大图标、Dock 内 CPU/RAM/网络小组件。Hemat 时小组件休眠")
+                }),
+                head(if list.is_empty() { t!("Пока пусто: настройте вид и сохраните", "None yet: set up a look and save it", ja: "まだありません: 外観を設定して保存してください", pt: "Nenhum ainda: monte uma aparência e salve", zh: "暂无：设置好外观后保存", es: "Ninguna todavía: crea una apariencia y guárdala", de: "Noch keine: Gestalten Sie ein Design und speichern Sie es", fr: "Aucune pour le moment : configurez une apparence et enregistrez-la", tr: "Henüz yok: bir görünüm ayarla ve kaydet", tw: "尚無外觀：設定好外觀後即可儲存", ko: "저장된 모양이 없습니다. 모양을 설정한 뒤 저장하세요.") } else { t!("Мои виды", "My looks", ja: "マイ外観", pt: "Minhas aparências", zh: "我的外观", es: "Mis aspectos", de: "Meine Designs", fr: "Mes apparences", tr: "Görünümlerim", tw: "我的外觀", ko: "내 모양") })];
             let active = active_look(&list, &now);
             for (k, th) in list.iter().enumerate() {
                 let accent = if th.colors[4] != u32::MAX { th.colors[4] } else { PALS[ALL.iter().position(|&s| s == th.style).unwrap_or(0)].accent };
@@ -948,25 +1058,25 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件", tr: "Araçlar", tw: "小工具", ko: "위젯")),
                 choice(t!("Загрузка процессора", "Processor load", ja: "CPU 使用率", pt: "Uso do processador", zh: "处理器占用", es: "Carga del procesador", de: "Prozessorauslastung", fr: "Charge du processeur", tr: "İşlemci yükü", tw: "處理器使用率", ko: "CPU 사용량"), &cpu, crate::opt(Opt::CpuWidget), |v| {
                     crate::set_opt(Opt::CpuWidget, v);
-                    crate::widgets::poll();
+                    crate::widgets::poll_now();
                     relook(true);
                 }),
                 toggle(t!("Занятая память", "Memory in use", ja: "メモリ使用率", pt: "Memória em uso", zh: "内存占用", es: "Memoria en uso", de: "Belegter Arbeitsspeicher", fr: "Mémoire utilisée", tr: "Kullanılan bellek", tw: "記憶體使用率", ko: "메모리 사용량"), crate::opt(Opt::MemWidget) != 0, tb(|| {
                     flip(Opt::MemWidget);
-                    crate::widgets::poll();
+                    crate::widgets::poll_now();
                 })),
                 toggle(t!("Загрузка видеокарты", "Graphics card load", ja: "GPU 使用率", pt: "Uso da placa de vídeo", zh: "显卡占用", es: "Carga de la GPU", de: "GPU-Auslastung", fr: "Charge du GPU", tr: "Ekran kartı yükü", tw: "GPU 使用率", ko: "GPU 사용량"), crate::opt(Opt::GpuWidget) != 0, tb(|| {
                     flip(Opt::GpuWidget);
-                    crate::widgets::poll();
+                    crate::widgets::poll_now();
                 })),
                 toggle(t!("Скорость сети", "Network speed", ja: "ネットワーク速度", pt: "Velocidade da rede", zh: "网速", es: "Velocidad de red", de: "Netzwerkgeschwindigkeit", fr: "Débit réseau", tr: "Ağ hızı", tw: "網路速度", ko: "네트워크 속도"), crate::opt(Opt::NetWidget) != 0, tb(|| {
                     flip(Opt::NetWidget);
-                    crate::widgets::poll();
+                    crate::widgets::poll_now();
                 })),
                 // compact: the two readings share one pill, CPU over RAM, instead of two pills of the row
                 toggle(t!("CPU и RAM в одной кнопке", "Compact CPU and RAM", ja: "CPU と RAM を 1 枚に", pt: "CPU e RAM compactos", zh: "CPU 与 RAM 合并为一张卡片", es: "CPU y RAM compactos", de: "CPU und RAM kompakt", fr: "CPU et RAM compacts", tr: "Kompakt CPU ve RAM", tw: "CPU 與 RAM 合併為一張卡片", ko: "CPU·RAM 한 장으로"), crate::opt(Opt::CompactStats) != 0, tb(|| {
                     flip(Opt::CompactStats);
-                    crate::widgets::poll();
+                    crate::widgets::poll_now();
                     relook(true);
                 })).hint(t!("одна кнопка: процессор над памятью", "one pill: the processor over the memory", ja: "1 枚に: CPU の上にメモリ", pt: "um cartão: CPU sobre a memória", zh: "一张卡片：处理器在上，内存在下", es: "una tarjeta: CPU sobre la memoria", de: "eine Karte: Prozessor über dem Speicher", fr: "une carte : CPU au-dessus de la mémoire", tr: "tek kart: işlemci belleğin üstünde", tw: "一張卡片：處理器在上，記憶體在下", ko: "한 장: CPU 위, 메모리 아래")),
             ]);
@@ -1900,6 +2010,19 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    #[test]
+    fn lord_preset_and_undo_round_trip() {
+        let mut cfg = i18n::style::GLASS_DEFAULT;
+        cfg.bell = false;
+        cfg.links = 7;
+        let lord = lord_glass(cfg);
+        assert_eq!((lord.appearance, lord.search, lord.icon, lord.dock, lord.round, lord.look), (1, 2, 35, 44, 70, 5));
+        assert!(!lord.bell && lord.links == 7, "fields the preset does not own stay the user's");
+        let undo = LordUndo { style: i18n::style::Style::Ruby, colors: [1, u32::MAX, 3, 4, 5, 6, 7], opacity: 85, side: i18n::style::Side::Top, autohide: i18n::style::AutoHide::Smart, glass: cfg, widgets: [2, 0, 1, 0] };
+        assert_eq!(lord_undo_parse(&lord_undo_text(&undo)), Some(undo));
+        assert_eq!(lord_undo_parse("junk"), None);
     }
 
     #[test]

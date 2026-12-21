@@ -24,7 +24,7 @@ const MAX_APPS: usize = 12;
 const RISE_MS: f32 = 150.0; // it comes out of the edge once the dock is down
 /// The glass looks behind itself again this often, as the dock's does (the setting; 0: only with a new picture).
 fn look_ms() -> u64 {
-    i18n::style::glass_cfg().look as u64 * 1000
+    winrust_common::power::look_secs(winrust_common::power::profile(), i18n::style::glass_cfg().look) as u64 * 1000
 }
 
 struct State {
@@ -185,7 +185,8 @@ pub(crate) unsafe fn update() {
     words.push((time, p_.text));
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     (apps.iter().map(|(i, f)| (*i as isize, *f)).collect::<Vec<_>>(), &words, SCALE.get().to_bits(), p_.accent, p_.text).hash(&mut hs);
-    (g.liquid, g.tint, g.clarity, g.round, winrust_common::style::mac_light()).hash(&mut hs);
+    let hemat = winrust_common::power::hemat();
+    (g.liquid && !hemat, if hemat { 0 } else { g.tint }, if hemat { 0 } else { g.clarity }, g.round, winrust_common::style::mac_light(), hemat).hash(&mut hs);
     let sig = hs.finish() | 1;
     // the glass looks behind itself again when the picture is made anew, and now and then while it rests (not on its
     // way: the dock is still in the picture then)
