@@ -368,6 +368,10 @@ pub(crate) unsafe fn update() {
             (s.w, s.h) = (NUB.0 * 0.5, 2.0); // grows in from a dot
         });
     }
+    ST.with_borrow_mut(|s| {
+        let kill = s.hud.as_ref().is_some_and(|h| match h.kind { Kind::Track => !music_on(), Kind::Note => !notes_on(), Kind::System => !system_on(), Kind::Alarm => !timer_on() });
+        if kill { s.hud = None; }
+    });
     if on() && music_on() {
         poll_media();
         watch_media();
@@ -408,6 +412,7 @@ fn watch_media() {
             return; // the poll still works
         };
         fn refresh() {
+            if !on() || !music_on() { return; } // off means off: no read, no wake
             crate::quick::read_media();
             let h = HWND_ISL.load(Relaxed) as HWND;
             if !h.is_null() {
@@ -529,7 +534,7 @@ unsafe fn watch(t: u64) {
         rang
     });
     if rang {
-        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40);
+        if timer_on() { windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40); }
     }
     if !hud_on() || !system_on() {
         return;
@@ -639,10 +644,10 @@ unsafe fn step(fs: bool) -> bool {
             (s.h, s.vh) = spring_kd(s.h, s.vh, th, dt, kh, dh);
         }
         if let Some(h) = &s.hud {
-            if h.level >= 0 { s.hud_level += (h.level as f32 - s.hud_level) * (1.0 - (-dt_real / 0.06).exp()); }
+            if h.level >= 0 { s.hud_level = if anim_off() { h.level as f32 } else { s.hud_level + (h.level as f32 - s.hud_level) * (1.0 - (-dt_real / 0.06).exp()) }; }
         }
         let hot_to = if s.hot.is_some() { 1.0 } else { 0.0 };
-        s.hot_t += (hot_to - s.hot_t) * (1.0 - (-dt_real / 0.07).exp());
+        s.hot_t = if anim_off() { hot_to } else { s.hot_t + (hot_to - s.hot_t) * (1.0 - (-dt_real / 0.07).exp()) };
         if (s.hot_t - hot_to).abs() < 0.02 { s.hot_t = hot_to; }
         let ta = match size {
             _ if !on() || fs => 0.0,
@@ -662,7 +667,9 @@ unsafe fn step(fs: bool) -> bool {
             (s.w, s.h, s.vw, s.vh) = (tw, th, 0.0, 0.0);
         }
         // the equalizer moves in the clock pill while music plays; an open island is drawn while the pointer is on it anyway
-        let animating = !settled || (wide && size == Size::Compact && s.alpha > 0.0 && eq_ms() > 0 && !anim_off()) || (s.hot_t > 0.0 && s.hot_t < 1.0);
+        let eq_live = playing && music_on() && eq_ms() > 0 && !anim_off() && s.alpha > 0.0 && matches!(size, Size::Compact | Size::Expanded);
+        let level_live = s.hud.as_ref().is_some_and(|h| h.level >= 0 && (s.hud_level - h.level as f32).abs() > 0.5) && !anim_off();
+        let animating = !settled || eq_live || level_live || (s.hot_t > 0.0 && s.hot_t < 1.0);
         // at rest the clock and the countdown are drawn once a second; the line never changes (drawn again now and
         // then all the same: the colours or the screen's scale may have)
         let every = if matches!(size, Size::Nub | Size::Hidden) { 10_000 } else { 1000 };
@@ -694,8 +701,9 @@ fn next_reminder() -> Option<String> {
 }
 
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
-unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
-    let (lw, lh, alpha, phase, hot, timer_end, hud_level, hot_t, open) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end, s.hud_level, s.hot_t, s.hover || s.pinned));
+unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
+    let m = if music_on() { m_in } else { None };
+    let (lw, lh, alpha, phase, hot, timer_end, hud_level, hot_t, open, th) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.timer_end, s.hud_level, s.hot_t, s.hover || s.pinned, s.th));
     let hud = ST.with_borrow(|s| s.hud.as_ref().map(|h| (h.glyph, h.text.clone(), h.level, h.body.clone(), h.kind)));
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
     let sx = crate::barmon::left() + (crate::barmon::width() - w) / 2;
@@ -735,8 +743,8 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(bg));
     // fake dark glass: a vertical gradient and a specular top edge, painted once per frame on the
     // canvas that already exists -- no backdrop capture, no blur, solid in every profile
-    if lh > COMPACT.1 {
-        let top_c = if crate::mac() { rgb(30, 32, 38) } else { mix(bg, white, 0.10) };
+    if lh > 12.0 {
+        let top_c = mix(bg, if crate::mac() { rgb(30, 32, 38) } else { mix(bg, white, 0.10) }, grown);
         let rows = 12;
         for i in 0..rows {
             let y0 = iy + ih * i as f32 / rows as f32;
@@ -753,10 +761,10 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
     let mid = top_pad + (h - top_pad) / 2;
     let (time, _) = clock_texts();
-    let timer = timer_end != 0;
+    let timer = timer_end != 0 && timer_on();
     let left_ms = timer_end.saturating_sub(now()) as i64 + 999;
-    let reveal = anim::smooth(40.0, 68.0, lh);
-    if !open && hud.as_ref().is_some_and(|h| h.4 == Kind::Note) && lh > 40.0 {
+    let reveal = anim::smooth(0.35, 0.85, if th > 1.0 { lh / th } else { 1.0 }); // one curve, reaches 1 at every target size
+    if !open && hud.as_ref().is_some_and(|h| h.4 == Kind::Note) && lh > 24.0 {
         // a notification: app tile with its initial, the app, one line of body; it collapses by itself
         let (_, app, _, body, _) = hud.clone().unwrap();
         let (white, dim) = (mix(bg, white, reveal), mix(bg, dim, reveal));
@@ -768,10 +776,11 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
         text(dc, &app, RECT { left: sc(62), top: top_pad + sc(10), right: w - sc(14), bottom: top_pad + sc(30) }, white, DT_LEFT);
         SelectObject(dc, fonts.small);
         text(dc, &body, RECT { left: sc(62), top: top_pad + sc(31), right: w - sc(14), bottom: top_pad + sc(52) }, dim, DT_LEFT);
-    } else if lh > if i18n::power::hemat() { 53.0 } else { 40.0 } {
+    } else if lh > 24.0 && hud.as_ref().is_none_or(|h| h.4 != Kind::Note || open) {
         // open; content fades in with the morph instead of popping at a threshold
         let (white, dim, accent) = (mix(bg, white, reveal), mix(bg, dim, reveal), mix(bg, accent, reveal));
-        let y = |v: i32| top_pad + sc(v);
+        let slide = ((1.0 - reveal) * sc(6) as f32) as i32;
+        let y = |v: i32| top_pad + sc(v) + slide;
         let btns = buttons(w, h, m.is_some(), timer, DATE_W.get());
         let muted = VOL.get().1;
         // what the button under the pointer does, in the place of the second line
@@ -879,7 +888,8 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 }
             }
         }
-    } else if h > sc(16) {
+    }
+    if h > sc(16) && lh < 68.0 {
         let fade = 1.0 - anim::smooth(28.0, 53.0, lh);
         let (white, dim, accent) = (mix(bg, white, fade), mix(bg, dim, fade), mix(bg, accent, fade));
         if let Some((glyph, line1, level, body, kind)) = hud.clone() {
@@ -1225,6 +1235,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             0
         }
         WM_MEDIA => {
+            if !on() || !music_on() { return 0; }
             ST.with_borrow_mut(|s| s.dirty = true);
             SetTimer(h, TIMER, FRAME_MS, None); // the new track at once
             0
@@ -1274,7 +1285,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     ShowWindow(h, SW_HIDE);
                     SetTimer(h, SNIP_TIMER, 120, None);
                 }
-                Some((_, Btn::Timer)) => ST.with_borrow_mut(|s| {
+                Some((_, Btn::Timer)) if timer_on() => ST.with_borrow_mut(|s| {
                     let t = now();
                     s.timer_end = if s.timer_end == 0 { t + 300_000 } else { (s.timer_end + 300_000).min(t + 7_200_000) };
                 }),
@@ -1288,6 +1299,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     GetWindowRect(h, &mut r);
                     crate::fly::toggle_month((r.left + r.right) / 2, top_y() + sc(month_gap()));
                 }
+                Some((_, Btn::Timer)) => {} // timer function off: the button is inert
                 None => ST.with_borrow_mut(|s| s.pinned = !s.pinned),
             }
             ST.with_borrow_mut(|s| (s.dirty, s.moved) = (true, now())); // a click is the pointer at work, like a move
