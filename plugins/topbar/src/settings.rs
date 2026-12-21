@@ -648,13 +648,16 @@ fn lord_undo_parse(text: &str) -> Option<LordUndo> {
         widgets[i] = v.trim().parse().ok()?;
     }
     let glass_lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("glass.")).collect();
-    if !glass_lines.iter().any(|l| l.starts_with("appearance=")) {
+    // every glass field the snapshot writes must be there with a number:
+    // a file torn after "appearance" is not a half restore
+    const GLASS_KEYS: [&str; 23] = ["liquid", "tint", "clarity", "appearance", "search", "taskview", "bell", "fill", "float", "shelf", "icon", "dock", "favorites", "rows", "dots", "seconds", "font", "round", "recent", "links", "store", "look", "mostused"];
+    if !GLASS_KEYS.iter().all(|k| glass_lines.iter().any(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix('=')).is_some_and(|v| v.trim().parse::<u32>().is_ok()))) {
         return None;
     }
     Some(LordUndo {
         style,
         colors,
-        opacity: get("opacity")?.trim().parse().ok()?,
+        opacity: get("opacity")?.trim().parse::<u8>().ok().filter(|v| *v <= 100)?,
         side: match get("side")?.trim() { "bottom" => i18n::style::Side::Bottom, "top" => i18n::style::Side::Top, "left" => i18n::style::Side::Left, "right" => i18n::style::Side::Right, _ => return None },
         autohide: match get("autohide")?.trim() { "off" => i18n::style::AutoHide::Off, "smart" => i18n::style::AutoHide::Smart, "always" => i18n::style::AutoHide::Always, _ => return None },
         glass: i18n::style::parse_glass(&glass_lines.join("\n")),
