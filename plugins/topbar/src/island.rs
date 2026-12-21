@@ -944,7 +944,7 @@ unsafe fn render(hwnd: HWND, m_in: Option<&crate::quick::Media>) {
             SelectObject(dc, fonts.semi);
             text(dc, &time, RECT { left: 0, top: top_pad, right: w, bottom: h }, white, DT_CENTER);
         }
-        let (white, dim, accent) = (mix(bg, white, fade * hud_fade), mix(bg, dim, fade * hud_fade), mix(bg, accent, fade * hud_fade));
+        let (white, dim) = (mix(bg, white, fade * hud_fade), mix(bg, dim, fade * hud_fade));
         if hud_fade > 0.01 {
             if let Some((glyph, line1, level, body, kind)) = last_hud.clone() {
             // a change: its icon, then a level or a line of text
