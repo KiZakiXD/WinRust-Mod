@@ -15,9 +15,10 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// Broken = no bar, and a taskbar that exists but is hidden.
+/// Broken = no bar and no visible taskbar. With Explorer replaced (rs-shell ended it) there is no Shell_TrayWnd
+/// at all, so requiring one left the session with no bar and no taskbar when topbar died after sign-in.
 fn broken(bar_up: bool, tray_present: bool, tray_visible: bool) -> bool {
-    !bar_up && tray_present && !tray_visible
+    !bar_up && (!tray_present || !tray_visible)
 }
 
 /// How the bar's last process ended, from its exit code once its window is gone.
@@ -142,6 +143,12 @@ fn recover(topbar: &Path, end: End, restart: bool) -> String {
     };
     let done = format!("topbar gone ({how}), taskbar hidden: --restore {}", shown(&restore));
     if !restart {
+        // --restore only unhides a taskbar window; with Explorer replaced there is none, so hand the session back
+        let tray = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
+        if tray.is_null() {
+            let e = Command::new("explorer.exe").creation_flags(NO_WINDOW).spawn();
+            return format!("{done}, no taskbar window: explorer started: {}", e.map_or_else(|e| e.to_string(), |_| "yes".into()));
+        }
         return format!("{done}, bar left closed");
     }
     let start = match Command::new("schtasks").args(["/run", "/tn", "topbar"]).creation_flags(NO_WINDOW).status() {
@@ -174,7 +181,7 @@ mod tests {
         assert!(broken(false, true, false));
         assert!(!broken(true, true, false)); // bar running: taskbar is meant to be hidden
         assert!(!broken(false, true, true)); // taskbar already back
-        assert!(!broken(false, false, false)); // explorer restarting
+        assert!(broken(false, false, false)); // explorer replaced or gone: no bar, no taskbar
     }
 
     #[test]

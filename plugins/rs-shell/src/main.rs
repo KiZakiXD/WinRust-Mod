@@ -603,7 +603,7 @@ fn overlay() {
 fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool) {
     let replace = policy.replace;
     let mut native_retry = Instant::now();
-    let (mut starts, mut misses, mut dmiss, mut stable, mut killed) = (0, 0, 0, 0, false);
+    let (mut starts, mut misses, mut dmiss, mut stable, mut killed, mut bar_stable) = (0, 0, 0, 0, false, 0);
     let mut runtime_check: Option<Instant> = None;
     let began = Instant::now();
     // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
@@ -652,14 +652,29 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         let lent = || winrust_common::settings::explorer_lent() || (replace && killed && !winrust_common::proc::shell_explorers().is_empty());
         dmiss = if policy.custom_desktop && desktop.exists() && !up() && !lent() { dmiss + 1 } else { 0 };
         if dmiss >= 2 { log(&format!("desktop respawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); dmiss = 0; }
-        if bar_up() { misses = 0; continue; }
+        if bar_up() {
+            misses = 0;
+            bar_stable += 1;
+            if bar_stable >= 10 { starts = 0; } // ~30 s up: earlier deaths were one-offs, the tries start over
+            continue;
+        }
+        bar_stable = 0;
         misses += 1;
         if misses < 2 { continue; }
         starts += 1;
         if starts > 3 || quiet(find_exe("topbar.exe")).spawn().is_err() {
             // the bar will not stay up: give the system's taskbar (and, if we ended it, Explorer) back and stop
             let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
-            if replace { start_shell_explorer(); }
+            if replace {
+                // One failed explorer start (antivirus, a shell window still held) must not leave no shell at all:
+                // keep asking until a shell Explorer is really there.
+                for _ in 0..20 {
+                    if !winrust_common::proc::shell_explorers().is_empty() { break; }
+                    start_shell_explorer();
+                    thread::sleep(Duration::from_secs(3));
+                }
+                log(&format!("overlay: explorer shell back: {}", !winrust_common::proc::shell_explorers().is_empty()));
+            }
             log("overlay: topbar keeps dying, system shell restored");
             return;
         }
