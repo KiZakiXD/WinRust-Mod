@@ -74,6 +74,13 @@ impl Progress {
 static JOB: Mutex<Option<Arc<Progress>>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static LAST_CANCELLED: AtomicBool = AtomicBool::new(false); // the last finished job was cancelled: the dialog says so
+static FINISHED: Mutex<Option<Snapshot>> = Mutex::new(None); // the last job's final counts, kept after JOB is cleared
+
+/// The file number shown while a job runs: the file being worked on is the next one after those already finished, so
+/// a single file being copied reads "1 of 1" rather than "0 of 1". Never above the total.
+fn shown_files(done: u64, total: u64) -> u64 {
+    if total == 0 { done } else { (done + 1).min(total) }
+}
 
 /// The file number shown while a job runs: the file being worked on is the next one after those already finished, so
 /// a single file being copied reads "1 of 1" rather than "0 of 1". Never above the total.
@@ -126,10 +133,9 @@ pub struct Snapshot {
     pub eta: Option<u64>, // seconds
 }
 
-/// A snapshot of the running job for the progress dialog; None while nothing runs.
-pub fn progress() -> Option<Snapshot> {
-    let j = JOB.lock().unwrap();
-    let p = j.as_ref()?;
+/// `live`: while the job runs the file being worked on is shown as the next number (`shown_files`); a final
+/// snapshot uses the raw count of finished items, so a cancelled job reports what it really removed.
+fn snapshot_of(p: &Progress, live: bool) -> Snapshot {
     let (b, tb) = (p.bytes.load(Relaxed), p.total_bytes.load(Relaxed));
     let (f, tf) = (p.files.load(Relaxed), p.total_files.load(Relaxed));
     let pct = if tb > 0 { (b * 100 / tb) as u32 } else if tf > 0 { (f * 100 / tf) as u32 } else { 0 };
@@ -144,12 +150,24 @@ pub fn progress() -> Option<Snapshot> {
             if rate > 0.0 { eta = Some(((tf.saturating_sub(f) as f64 / rate).ceil() as u64).min(359_999)); }
         }
     }
-    Some(Snapshot {
+    Snapshot {
         what: p.what.clone(),
         current: p.current.lock().ok().map(|s| s.clone()).unwrap_or_default(),
-        files: shown_files(f, tf), total_files: tf, bytes: b, total_bytes: tb,
+        files: if live { shown_files(f, tf) } else { f }, total_files: tf, bytes: b, total_bytes: tb,
         pct: pct.min(100), paused: p.is_paused(), speed, eta,
-    })
+    }
+}
+
+/// A snapshot of the running job for the progress dialog; None while nothing runs.
+pub fn progress() -> Option<Snapshot> {
+    let j = JOB.lock().unwrap();
+    j.as_ref().map(|p| snapshot_of(p, true))
+}
+
+/// The final snapshot of the job that just ended (taken before JOB was cleared), so a very short job still shows
+/// its real counts and completion instead of the last polled state.
+pub fn finished() -> Option<Snapshot> {
+    FINISHED.lock().unwrap().clone()
 }
 
 /// Asks the running job to stop (copy/move, delete, pack, unpack). Half-made files or archives are cleaned up.
@@ -210,6 +228,7 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<JobProduct,
     }
     let p = Progress::new(what);
     LAST_CANCELLED.store(false, Relaxed);
+    *FINISHED.lock().unwrap() = None; // a new job: the previous final snapshot is no longer relevant
     *JOB.lock().unwrap() = Some(p.clone());
     unsafe { super::progress::show(&p.what); } // the progress dialog reads JOB on its own timer
     let ticker = std::thread::spawn({
@@ -226,7 +245,9 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<JobProduct,
     std::thread::spawn(move || {
         background_io(); // the whole job (walking, copying, deleting) stays friendly to the UI and other apps
         let r = f(&p);
+        let last = snapshot_of(&p, false);
         LAST_CANCELLED.store(p.cancelled(), Relaxed);
+        *FINISHED.lock().unwrap() = Some(last);
         *JOB.lock().unwrap() = None;
         RUNNING.store(false, Relaxed);
         unsafe { super::progress::job_ended(); } // wake the dialog now: it shows the result and closes without a wait for its timer
@@ -810,10 +831,11 @@ pub fn recycle_delete(h: isize, from: Vec<PathBuf>) -> bool {
     let what = t!("Удаление в корзину", "Deleting to the Recycle Bin", ja: "ごみ箱へ削除中", pt: "Excluindo para a Lixeira", zh: "正在删除到回收站", es: "Eliminando a la Papelera de reciclaje", de: "In den Papierkorb löschen", fr: "Suppression vers la Corbeille", tr: "Geri Dönüşüm Kutusuna siliniyor", tw: "正在刪除至資源回收筒").to_string();
     spawn(h, what, move |p| {
         super::sh::init(); // the shell's file operation needs an STA of its own
-        // the cancel / pause flags and item counters are shared with the shell's progress sink: Cancel returns E_ABORT
-        // between items, Pause blocks the callback, and UpdateProgress feeds the dialog's item percentage
+        // the cancel / pause flags are shared with the shell's progress sink: Cancel returns E_ABORT between items,
+        // Pause blocks the callback, and PostDeleteItem counts the items actually removed (the shell's own
+        // UpdateProgress counts copy units, two per file, not items)
         p.total_files.store(from.len() as u64, Relaxed);
-        let r = super::sh::delete_recycle(h as *mut _, &from, p.cancel.clone(), p.pause.clone(), p.files.clone(), p.total_files.clone());
+        let r = super::sh::delete_recycle(h as *mut _, &from, p.cancel.clone(), p.pause.clone(), p.files.clone());
         let cancelled = matches!(r.outcome, super::sh::Outcome::Cancelled) || p.cancelled();
         let mut fresh: Vec<super::recycle::Item> = r.new_paths.iter().filter_map(|p| super::recycle::item_for_data(p)).collect();
         if fresh.is_empty() && !r.deleted.is_empty() {
