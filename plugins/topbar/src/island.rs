@@ -19,7 +19,7 @@ const SNIP_TIMER: usize = 2; // the screenshot starts once the island is off the
 const FRAME_MS: u32 = 16;
 const WATCH_MS: u32 = 100; // at rest: the pointer, the volume and the timer are looked at this often; nothing is drawn
 const POLL_MS: u64 = 1500; // an open island reads the media at least this often, whatever moves (the events below are faster)
-const POLL_REST_MS: u64 = 6000; // a closed one only as a net under those events: each read costs some 10 ms of processor
+const POLL_REST_MS: u64 = 20000; // a closed one only as a net under those events: each read costs some 10 ms of processor
 /// How long the pointer rests on the edge before the island opens (IslandDelay): passing by does nothing.
 fn dwell_ms() -> u64 {
     [240, 60, 600][crate::opt(Opt::IslandDelay).min(2) as usize]
@@ -1053,7 +1053,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (c, over.is_some() && !hover && !s.block, hover || s.pinned)
             });
             set_through(h, !open);
-            if ST.with_borrow(|s| t.saturating_sub(s.last_watch) >= 80) {
+            // VOL/BAT are refreshed once a second by the status poll and brightness is gated to
+            // 500 ms inside watch(); looking oftener only re-reads the same cache. A volume-key
+            // burst and a timer about to ring still look at once.
+            let watch_due = ST.with_borrow(|s| t < s.burst || (s.timer_end != 0 && s.timer_end.saturating_sub(t) < 1000) || t.saturating_sub(s.last_watch) >= 500);
+            if watch_due {
                 ST.with_borrow_mut(|s| s.last_watch = t);
                 watch(t);
             }
@@ -1079,7 +1083,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }) {
                     retop(h);
                 }
-                WATCH_MS
+                // the pointer is the only thing left to look for: at the normal/long dwell a
+                // 200 ms look still opens on time; the fast dwell keeps 100 ms
+                if dwell_ms() >= 240 { WATCH_MS * 2 } else { WATCH_MS }
             };
             // the media is read on time whatever moves: the equalizer's 50 ms ticks used to skip the poll for good
             if ST.with_borrow(|s| t.saturating_sub(s.last_poll) >= if s.hover || s.pinned { POLL_MS } else { POLL_REST_MS }) {

@@ -2793,7 +2793,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_CLIPBOARDUPDATE => { PostMessageW(h, clipcue::WM_CLIPCUE, 0, 0); 0 }
             clipcue::WM_CLIPCUE => { clipcue::refresh(); 0 }
             WM_TIMER if wp == MOVE_TIMER => { finish_move(h); 0 }
-            WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); 0 }
+            WM_TIMER if !desk() && wp == 11 => {
+                // nobody sees a minimized folder: look rarely, and at once again once restored
+                if IsIconic(h) != 0 {
+                    SetTimer(h, 11, 5000, None);
+                } else {
+                    SetTimer(h, 11, 1500, None);
+                    refresh_if_changed(h);
+                }
+                0
+            }
             WM_TIMER if !desk() && wp == 12 => {
                 KillTimer(h, 12);
                 // a name box was open: try again shortly

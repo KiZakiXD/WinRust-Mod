@@ -996,7 +996,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh_lang();
         }
         WM_TIMER if wp == LANG_TIMER => {
-            refresh_lang();
+            // the IME label can lag half a second; the drag poll below cannot
+            thread_local!(static LANG_TICK: Cell<u32> = const { Cell::new(0) });
+            if LANG_TICK.replace(LANG_TICK.get() + 1) % 3 == 0 {
+                refresh_lang();
+            }
             drop_target::poll(); // a drag held over a button of an elevated bar (no drop target there) brings its window forward
         }
         LANG_READY => lang_ready(hwnd),
@@ -1446,7 +1450,7 @@ fn main() {
         quick::refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
-        SetTimer(hwnd, LANG_TIMER, 80, None); // Shift can change IME mode without changing the layout or focus
+        SetTimer(hwnd, LANG_TIMER, 200, None); // Shift can change IME mode without changing the layout or focus
         BAR.store(hwnd as isize, Relaxed);
         touchpad::listen(hwnd); // three-finger swipe down: Explorer's own does nothing while its taskbar is hidden
         i18n::shortcuts::allow_broadcast(hwnd as _); // the bar may run elevated, rust-shortcuts does not

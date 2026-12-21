@@ -42,7 +42,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             // like explorer's desktop: wallpaper apps look for a SHELLDLL_DefView under Progman
             CreateWindowExW(0, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             watch_desktop(h as isize);
-            SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
+            SetTimer(h, 7, 5000, None); // live wallpaper on / off (desk::check_live); spawn paths check at once
         } else {
             SetTimer(h, 11, 1500, None); // refresh_if_changed
             THUMB_PX.store(ui::sc(saved_thumb_size()), Relaxed);
