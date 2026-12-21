@@ -12,6 +12,46 @@ static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 static WIN_HELD: AtomicU32 = AtomicU32::new(0); // Win+key still down: auto-repeat must not re-fire the action
 static PREV_DESKTOP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SynthKey {
+    Mask,
+    WinRelease(u16),
+}
+
+static SYNTH: std::sync::OnceLock<std::sync::mpsc::SyncSender<SynthKey>> = std::sync::OnceLock::new();
+
+/// Returns the dedicated worker channel that runs `SendInput` off the `WH_KEYBOARD_LL` thread.
+/// Calling `SendInput` or `keybd_event` synchronously inside `kb_hook` deadlocks any upstream low-level hook
+/// blocked in `CallNextHookEx` until `LowLevelHooksTimeout` expires (#1069).
+fn synth_tx() -> &'static std::sync::mpsc::SyncSender<SynthKey> {
+    SYNTH.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SynthKey>(16);
+        let _ = std::thread::Builder::new().name("kb-synth".into()).spawn(move || {
+            for cmd in rx {
+                unsafe {
+                    match cmd {
+                        SynthKey::Mask => { tap_mask(); }
+                        SynthKey::WinRelease(vk) => { win_release(vk); }
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
+
+fn send_synth(tx: &std::sync::mpsc::SyncSender<SynthKey>, cmd: SynthKey) -> bool {
+    tx.try_send(cmd).is_ok()
+}
+
+fn queue_mask() {
+    send_synth(synth_tx(), SynthKey::Mask);
+}
+
+fn queue_win_release(vk: u16) -> bool {
+    send_synth(synth_tx(), SynthKey::WinRelease(vk))
+}
+
 /// The Win keys Windows still holds down although their release already went by.
 fn stuck_win(seen: u8, system: u8) -> u8 {
     system & !seen
@@ -222,8 +262,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
                 if !h.is_null() {
                     if down0 {
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        queue_mask();
                         let mut pid = 0;
                         GetWindowThreadProcessId(h, &mut pid);
                         AllowSetForegroundWindow(pid);
@@ -250,7 +289,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             let stuck = stuck_win(next_win, sys);
             for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
                 if stuck & bit != 0 {
-                    win_release(vk);
+                    queue_win_release(vk);
                 }
             }
         }
@@ -276,8 +315,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             let eat_win = || {
                 WIN_ALONE.store(false, Relaxed);
                 if cur & (sc::MOD_ALT | sc::MOD_WIN) != 0 {
-                    keybd_event(0xE8, 0, 0, 0);
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    queue_mask();
                 }
             };
             // the tiling shortcut (default Ctrl+Alt+T) runs the same action as the bar settings window, once per key press
@@ -308,8 +346,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     WIN_ALONE.store(false, Relaxed);
                     if cur & (sc::MOD_ALT | sc::MOD_WIN) != 0 {
                         // a key between Win/Alt down and up, so Windows does not open Start or the window's menu on release
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        queue_mask();
                     }
                     let wp = match capture {
                         crate::snip::Snip::Region => 0,
@@ -324,8 +361,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if (0x31..=0x39).contains(&k.vkCode) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    queue_mask(); // a key between Win down and up: no Start menu on release
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_NUM, k.vkCode as usize - 0x31, 0);
                 }
                 return 1;
@@ -352,8 +388,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if (!system_switcher() || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    queue_mask(); // a key between Win down and up: no Start menu on release
                     PostMessageW(BAR.load(Relaxed) as HWND, NEXT_LANG, held(VK_SHIFT) as usize, 0);
                 }
                 return 1;
@@ -464,7 +499,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                                 // Enter: switch now; the Alt release afterwards must not open the menu bar
                                 SWITCHING.store(false, Relaxed);
                                 PostMessageW(bar, ALT_UP, 0, 0);
-                                keys(&[0xE8]);
+                                queue_mask();
                             }
                         }
                     }
@@ -472,7 +507,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 if matches!(k.vkCode as u16, VK_LMENU | VK_RMENU | VK_MENU) && !down {
                     SWITCHING.store(false, Relaxed);
-                    keys(&[0xE8]); // the target app must not take the lone Alt release as "open the menu bar"
+                    queue_mask(); // the target app must not take the lone Alt release as "open the menu bar"
                     PostMessageW(bar, ALT_UP, 0, 0);
                 }
             }
@@ -486,10 +521,10 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
                     // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
                     // clears WIN_ALONE before the release.
-                    let sent = win_release(k.vkCode as u16);
+                    let queued = queue_win_release(k.vkCode as u16);
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
-                    if sent {
-                        return 1; // not sent (UIPI, secure desktop): the real release must get through
+                    if queued {
+                        return 1; // queue full or uninitialized: the real release must get through
                     }
                 }
             } else if down {
@@ -580,6 +615,19 @@ mod tests {
         assert!(!touchpad_search_tap(false, true, true, false));
         assert!(!touchpad_search_tap(true, false, true, false));
         assert!(!touchpad_search_tap(true, true, false, false));
+    }
+
+    #[test]
+    fn send_synth_is_nonblocking_and_reports_capacity_and_disconnect() {
+        use super::{send_synth, SynthKey};
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        assert!(send_synth(&tx, SynthKey::Mask));
+        assert!(send_synth(&tx, SynthKey::WinRelease(VK_LWIN)));
+        assert!(!send_synth(&tx, SynthKey::WinRelease(VK_RWIN)), "full channel must not block");
+        assert_eq!(rx.recv().unwrap(), SynthKey::Mask);
+        assert_eq!(rx.recv().unwrap(), SynthKey::WinRelease(VK_LWIN));
+        drop(rx);
+        assert!(!send_synth(&tx, SynthKey::WinRelease(VK_LWIN)), "disconnected worker falls back to real release");
     }
 
     #[test]
