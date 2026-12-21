@@ -305,16 +305,23 @@ pub(super) unsafe fn reload_icons() {
 }
 
 /// Icon of a running window for its bar button: its exe's icon at the exact size (cached), else what the window reports.
+/// Whether "End process" may sweep same-image instances and descendant processes for a root process.
+/// Shell (`GetShellWindow()`), File Explorer, and Rust Explorer launch unrelated user apps, so only
+/// the window's own process should be ended for them.
+fn may_sweep_descendants(image: &str, is_shell: bool) -> bool {
+    !is_shell && !image.ends_with(r"\explorer.exe") && !image.ends_with(r"\rust-explorer.exe")
+}
+
 /// Every process of the app these windows belong to, the windows' own first. "End process" ended only the process
 /// that owns the window, and much of an app is often elsewhere: a Store app's window belongs to ApplicationFrameHost
 /// (ending that left the app running and took the frames of every other Store app), a browser or an Electron app
 /// keeps helpers and a tray process going, and some start again from a helper that was left.
 /// So: the app behind a Store frame instead of the frame host; everything those processes started; and every other
-/// process of the same program file in this session. Programs that belong to Windows (File Explorer is the shell's
-/// own process) get no such sweep: only the window's process and what it started.
+/// process of the same program file in this session. Programs that belong to Windows get no same-image sweep, and
+/// the shell (`GetShellWindow()` / `explorer.exe`) and `rust-explorer.exe` get neither same-image nor descendant sweeps.
 ///
-/// Returns how many of them own the windows, and the list.
-unsafe fn app_processes(wins: &[HWND]) -> (usize, Vec<u32>) {
+/// Returns per-root descendant-sweep flags (length = number of window-owning roots) and the process list.
+unsafe fn app_processes(wins: &[HWND]) -> (Vec<bool>, Vec<u32>) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
@@ -373,40 +380,64 @@ unsafe fn app_processes(wins: &[HWND]) -> (usize, Vec<u32>) {
         ok = Process32NextW(snap, &mut e) != 0;
     }
     CloseHandle(snap);
+    let mut shell_pid = 0u32;
+    let shell_hwnd = GetShellWindow();
+    if !shell_hwnd.is_null() {
+        GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+    }
+    let root_images: Vec<String> = roots.iter().map(|&p| image(p)).collect();
+    let root_sweep: Vec<bool> = roots
+        .iter()
+        .zip(&root_images)
+        .map(|(&p, img)| may_sweep_descendants(img, shell_pid != 0 && p == shell_pid))
+        .collect();
     let mut out = roots.clone();
-    // the same program file, in this session. Not for a program that runs other people's programs (a script host, a
-    // console): its other processes are other apps.
+    // Only sweep same-image and descendant processes for roots allowed to sweep (never the shell or file managers).
     const HOSTS: [&str; 16] = ["python.exe", "pythonw.exe", "java.exe", "javaw.exe", "node.exe", "electron.exe", "dotnet.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "msiexec.exe"];
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase() + r"\";
-    let files: Vec<String> = roots.iter().map(|&p| image(p)).filter(|f| !f.is_empty() && !f.starts_with(&windir) && !HOSTS.iter().any(|h| f.ends_with(&format!(r"\{h}")))).collect();
+    let files: Vec<String> = root_images
+        .iter()
+        .zip(&root_sweep)
+        .filter(|(f, allow)| **allow && !f.is_empty() && !f.starts_with(&windir) && !HOSTS.iter().any(|h| f.ends_with(&format!(r"\{h}"))))
+        .map(|(f, _)| f.clone())
+        .collect();
+    let mut sweep_queue: Vec<u32> = roots
+        .iter()
+        .zip(&root_sweep)
+        .filter(|(_, allow)| **allow)
+        .map(|(&p, _)| p)
+        .collect();
     let (mut mine, mut theirs) = (0u32, 0u32);
     ProcessIdToSessionId(GetCurrentProcessId(), &mut mine);
     if !files.is_empty() {
         for &(pid, _) in &all {
             if pid > 4 && pid != GetCurrentProcessId() && !out.contains(&pid) && ProcessIdToSessionId(pid, &mut theirs) != 0 && theirs == mine && files.contains(&image(pid)) {
                 out.push(pid);
+                sweep_queue.push(pid);
             }
         }
     }
-    // what they started, and what those started. A parent id may be the number of a process long gone that one of
+    // what sweepable processes started, and what those started. A parent id may be the number of a process long gone that one of
     // ours now has: a child is one that began after its parent. Never this bar.
     let mut i = 0;
-    while i < out.len() {
-        let parent = out[i];
+    while i < sweep_queue.len() {
+        let parent = sweep_queue[i];
         let since = born(parent);
         for &(pid, pp) in &all {
             if pp == parent && pid > 4 && pid != GetCurrentProcessId() && !out.contains(&pid) && since != 0 && born(pid) >= since {
                 out.push(pid);
+                sweep_queue.push(pid);
             }
         }
         i += 1;
     }
-    (roots.len(), out)
+    (root_sweep, out)
 }
 
 /// "End process": ends every process of the app (see app_processes). `dry`: only says which, in the trace.
 pub(super) unsafe fn end_app(wins: &[HWND], dry: bool) {
-    let (own, pids) = app_processes(wins);
+    let (root_sweep, pids) = app_processes(wins);
+    let own = root_sweep.len();
     liquid::note(&format!("end app: {own} own the windows, all: {pids:?}"));
     if dry {
         return;
@@ -417,7 +448,8 @@ pub(super) unsafe fn end_app(wins: &[HWND], dry: bool) {
         // rest of the app is ended where that is allowed: a helper that is gone already, or one this bar may not
         // end, is passed over without a prompt each.
         if (p.is_null() || TerminateProcess(p, 1) == 0) && i < own {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
+            let args = if root_sweep[i] { format!("/F /T /PID {pid}") } else { format!("/F /PID {pid}") };
+            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&args).as_ptr(), null(), SW_HIDE);
         }
         if !p.is_null() {
             CloseHandle(p);
@@ -824,5 +856,15 @@ mod tests {
             m.remove(&(fail_key.to_string(), 24));
             m.remove(&(fail_key.to_string(), 36));
         });
+    }
+
+    #[test]
+    fn shell_and_file_manager_roots_skip_descendant_sweep() {
+        assert!(!may_sweep_descendants(r"c:\windows\explorer.exe", false));
+        assert!(!may_sweep_descendants(r"c:\program files\winrust\rust-explorer.exe", false));
+        assert!(!may_sweep_descendants(r"c:\custom\shell.exe", true));
+        assert!(may_sweep_descendants(r"c:\program files\google\chrome\application\chrome.exe", false));
+        assert!(may_sweep_descendants(r"c:\windows\system32\notepad.exe", false));
+        assert!(may_sweep_descendants(r"c:\users\dev\appdata\local\programs\microsoft vs code\code.exe", false));
     }
 }
