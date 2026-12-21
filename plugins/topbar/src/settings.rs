@@ -509,24 +509,6 @@ const SHOT_TEMPLATE: &str = "\
 # name: %Y %m %d %H %M %S, %window (the program in front), %%
 name = Screenshot %Y-%m-%d %H-%M-%S
 #
-# Upload (switched on in Bar settings > Screenshots). Nothing is sent while there is no url.
-# method = POST            (GET, POST, PUT, PATCH)
-# body = multipart         (multipart, form, json, xml, binary)
-# file_field = file        (multipart: the field the picture goes in)
-# field.NAME = value       (multipart and form fields; in form, %base64 is the picture)
-# header.NAME = value
-# template = {\"image\":\"%base64\",\"name\":\"%name\"}     (the json / xml body)
-# link = attachments.0.url (where the address is in a JSON answer; empty: the whole answer is the address)
-#
-# catbox.moe:
-# url = https://catbox.moe/user/api.php
-# file_field = fileToUpload
-# field.reqtype = fileupload
-# field.userhash = your hash
-#
-# Discord webhook (keep ?wait=true, or Discord answers nothing):
-# url = https://discord.com/api/webhooks/ID/TOKEN?wait=true
-# link = attachments.0.url
 ";
 
 fn shot_text() -> String {
@@ -593,7 +575,7 @@ unsafe fn shot_rows() -> Vec<Row> {
                 let _ = std::fs::write(shot::cfg_file(), shotcfg::with_line(&shot_text(), "folder", &path));
             }
         }).hint(shot::folder(&c).to_string_lossy()),
-        Row::new(t!("Шаблон имени и загрузка (текстовый файл)", "Name template and upload (text file)", ja: "ファイル名とアップロード (テキスト)", pt: "Nome do arquivo e envio (arquivo de texto)", zh: "文件名模板与上传（文本文件）"), Kind::Action, |_| edit_shot_file()).hint(if c.name.is_empty() { shotcfg::DEFAULT_NAME.to_string() } else { c.name.clone() }),
+        Row::new(t!("Шаблон имени и загрузка (текстовый файл)", "Name template (text file)", ja: "ファイル名とアップロード (テキスト)", pt: "Nome do arquivo e envio (arquivo de texto)", zh: "文件名模板与上传（文本文件）"), Kind::Action, |_| edit_shot_file()).hint(if c.name.is_empty() { shotcfg::DEFAULT_NAME.to_string() } else { c.name.clone() }),
         head(t!("Формат", "Format", ja: "形式", pt: "Formato", zh: "格式")),
         choice(t!("Формат файла", "File format", ja: "ファイル形式", pt: "Formato do arquivo", zh: "文件格式"), &[(0, "PNG".to_string()), (1, "JPG".to_string()), (2, "WEBP".to_string())], crate::opt(Opt::ShotFormat), |f| crate::set_opt(Opt::ShotFormat, f)),
     ];
@@ -601,9 +583,6 @@ unsafe fn shot_rows() -> Vec<Row> {
         let q: Vec<_> = [60u32, 75, 85, 90, 95, 100].into_iter().map(|q| (q, q.to_string())).collect();
         v.push(choice(t!("Качество JPG", "JPG quality", ja: "JPG の品質", pt: "Qualidade do JPG", zh: "JPG 质量"), &q, match crate::opt(Opt::ShotQuality) { 0 => 90, q => q }, |q| crate::set_opt(Opt::ShotQuality, q)));
     }
-    v.push(head(t!("Загрузка на сервер", "Upload", ja: "アップロード", pt: "Envio", zh: "上传")));
-    let url = if c.url.is_empty() { t!("Адрес не задан (в текстовом файле)", "No address yet (in the text file)", ja: "URL 未設定 (テキストファイル)", pt: "Sem endereço (no arquivo de texto)", zh: "未设置网址（见文本文件）").to_string() } else { c.url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").to_string() };
-    v.push(toggle(t!("Загружать каждый снимок", "Upload every screenshot", ja: "撮影のたびにアップロード", pt: "Enviar cada captura", zh: "每次截图后上传"), !on(Opt::ShotUpload), || flip(Opt::ShotUpload)).hint(url));
     v
 }
 

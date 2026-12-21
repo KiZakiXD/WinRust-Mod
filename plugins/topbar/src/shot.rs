@@ -91,7 +91,10 @@ pub(crate) unsafe fn save_bitmap(bmp: HBITMAP, app: &str) -> Option<String> {
     let c = cfg();
     let (ext, mime) = [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp")][opt(Opt::ShotFormat).min(2) as usize];
     let stem = shotcfg::file_name(&c.name, [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond], app);
-    let (disk, upload) = (opt(Opt::ShotNoFile) == 0, opt(Opt::ShotUpload) != 0);
+    // WinRust-Mod: screenshot upload is removed. Screenshots stay local
+    // (file + clipboard); a leftover ShotUpload option or url in
+    // topbar-shot.txt must not send anything.
+    let (disk, upload) = (opt(Opt::ShotNoFile) == 0, false);
     let mut saved = String::new();
     let mut sent = false;
     if disk || upload {
