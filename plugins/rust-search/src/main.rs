@@ -6,7 +6,7 @@
 use std::{
     env,
     fs::{self, File},
-    io::{self, BufWriter, Read, Write},
+    io::{self, Read, Write},
     mem::{size_of, ManuallyDrop},
     os::windows::io::FromRawHandle,
     path::PathBuf,
@@ -381,23 +381,34 @@ fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
     (jid == j.UsnJournalID && usn >= j.FirstUsn && usn <= j.NextUsn).then_some((idx, usn))
 }
 
-/// Writes the snapshot (temp file + rename, so a crash never leaves a torn file) if anything changed.
+/// Only the periodic writer calls this. Consume the dirty flag while the journal position and
+/// names are consistent. A newer journal event sets it again, even if the older save succeeds.
+fn save_with(sh: &Mutex<Shared>, persist: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    {
+        let mut g = sh.lock().unwrap();
+        if !g.dirty {
+            return Ok(());
+        }
+        // Reserve exactly one snapshot, transiently. A failed allocation leaves the index dirty.
+        bytes.try_reserve_exact(48 + 12 * g.idx.ents.len() + g.idx.arena.len()).map_err(io::Error::other)?;
+        g.idx.write_to(&mut bytes, g.jid, g.usn)?;
+        g.dirty = false;
+    }
+    persist(&bytes).inspect_err(|_| sh.lock().unwrap().dirty = true)
+}
+
+/// Queries and journal updates can run while the filesystem writes and renames the snapshot.
 fn save(drive: char, sh: &Mutex<Shared>) {
     let Some(path) = index_path(drive) else { return };
-    let mut g = sh.lock().unwrap();
-    if !g.dirty {
-        return;
-    }
-    let tmp = path.with_extension("tmp");
-    let r = fs::create_dir_all(path.parent().unwrap()).and_then(|_| {
-        let mut w = BufWriter::new(File::create(&tmp)?);
-        g.idx.write_to(&mut w, g.jid, g.usn)?;
-        w.flush()?;
+    let r = save_with(sh, |bytes| {
+        let tmp = path.with_extension("tmp");
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&tmp, bytes)?;
         fs::rename(&tmp, &path)
     });
-    match r {
-        Ok(()) => g.dirty = false,
-        Err(e) => eprintln!("cannot save index to {}: {e}", path.display()),
+    if let Err(e) = r {
+        eprintln!("{}", winrust_common::tf!("cannot save index to {}: {e}", "cannot save index to {}: {e}", tw: "無法將索引儲存至 {}：{e}", path.display()));
     }
 }
 
@@ -420,7 +431,9 @@ fn full_path(idx: &Index, drive: char, mut rec: u32) -> String {
 /// Case-insensitive `name.contains(t)` for an already-lowercase `t`. Names are scanned millions of times
 /// per query, so the ASCII case (nearly all names) must not allocate.
 fn contains_ci(name: &str, t: &str) -> bool {
-    if name.is_ascii() && t.is_ascii() {
+    if name.is_ascii() {
+        // Lowercasing an ASCII name cannot introduce a non-ASCII term.
+        if !t.is_ascii() { return false; }
         let (h, n) = (name.as_bytes(), t.as_bytes());
         if n.is_empty() {
             return true;
@@ -829,6 +842,36 @@ mod tests {
         assert_eq!(full_path(&idx, 'C', 13), "C:\\Users\\Docs\\renamed.txt");
         assert_eq!(query(&idx, 'C', &["report".into()], &[]).1, 1); // "Report Final.TXT" is gone
         assert_eq!(idx.len(), 7);
+    }
+
+    #[test]
+    fn saving_does_not_hold_index_lock_or_lose_journal_changes() {
+        let sh = Mutex::new(Shared { idx: sample(), jid: 42, usn: 100, dirty: true });
+        save_with(&sh, |bytes| {
+            let (_, jid, usn) = Index::read_from(bytes).unwrap();
+            assert_eq!((jid, usn), (42, 100));
+            let mut g = sh.try_lock().expect("queries must run during disk I/O");
+            g.usn += 1;
+            g.dirty = true;
+            Ok(())
+        }).unwrap();
+        assert!(sh.lock().unwrap().dirty);
+        assert!(save_with(&sh, |_| Err(io::Error::other("disk full"))).is_err());
+        assert!(sh.lock().unwrap().dirty);
+        save_with(&sh, |bytes| {
+            assert_eq!(Index::read_from(bytes).unwrap().2, 101);
+            Ok(())
+        }).unwrap();
+        save_with(&sh, |_| panic!("clean index was written twice")).unwrap();
+    }
+
+    #[test]
+    fn non_ascii_terms_match_only_possible_names() {
+        for name in ["", "ReadMe.TXT", "公司報表A.TXT", "ÄPFEL.txt", "ß", "abé", "測試🍎"] {
+            for q in ["報表a", "🍎", "äpfel", "a", "", "txt", "é"] {
+                assert_eq!(contains_ci(name, q), name.to_lowercase().contains(q));
+            }
+        }
     }
 
     fn snapshot(idx: &Index) -> Vec<u8> {

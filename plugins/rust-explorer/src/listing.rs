@@ -439,7 +439,7 @@ pub(super) fn desk_rows_changed() -> bool {
 // shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
 pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
     if RENAMING.load(Relaxed) { return; }
-    let (list, dir, paths) = selected();
+    let (list, dir) = ST.with_borrow(|st| (st.list, st.dir.clone()));
     if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
     let root: PathBuf = dir.components().take(2).collect();
     if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
@@ -462,9 +462,10 @@ pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
         SEEN_CHANGE.set(now);
         return;
     }
+    // Only enumerate selected items when we actually need to replace the rows.
+    let paths = selected().2;
     load_rows(h, dir, now, fresh);
-    let list = ST.with_borrow(|st| st.list);
-    let again: Vec<usize> = ST.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.hdr && paths.contains(&st.dir.join(&r.name))).map(|(i, _)| i).collect());
+    let (list, again) = ST.with_borrow(|st| (st.list, selection_indices(&st.dir, &st.rows, &paths)));
     for i in again {
         let mut item: LVITEMW = std::mem::zeroed();
         (item.stateMask, item.state) = (LVIS_SELECTED, LVIS_SELECTED);
@@ -730,15 +731,17 @@ pub(super) fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
     })
 }
 
+/// Preserve display order, including the first selected row that F5 scrolls into view.
+fn selection_indices(dir: &Path, rows: &[Row], paths: &[PathBuf]) -> Vec<usize> {
+    if paths.is_empty() { return Vec::new(); }
+    let wanted: std::collections::HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+    rows.iter().enumerate().filter(|(_, r)| !r.hdr && wanted.contains(dir.join(&r.name).as_path())).map(|(i, _)| i).collect()
+}
+
 /// Selects the rows whose full paths are in `paths` (as after a reload that cleared the selection) and scrolls the first
 /// into view: F5 keeps a renamed file selected on screen.
 pub(super) unsafe fn select_paths(paths: &[PathBuf]) {
-    let (list, hits) = ST.with_borrow(|st| {
-        let hits: Vec<usize> = st.rows.iter().enumerate()
-            .filter(|(_, r)| !r.hdr && paths.iter().any(|p| *p == st.dir.join(&r.name)))
-            .map(|(i, _)| i).collect();
-        (st.list, hits)
-    });
+    let (list, hits) = ST.with_borrow(|st| (st.list, selection_indices(&st.dir, &st.rows, paths)));
     let Some(&first) = hits.first() else { return };
     unsafe {
         let mut none: LVITEMW = std::mem::zeroed();
@@ -752,4 +755,15 @@ pub(super) unsafe fn select_paths(paths: &[PathBuf]) {
         }
         put(list, LVM_ENSUREVISIBLE, first, 0);
     }
+}
+
+#[test]
+fn restoring_selection_uses_row_order_and_ignores_headers_and_missing_paths() {
+    let dir = Path::new(r"C:\folder");
+    let row = |name: &str, hdr| Row { name: name.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr, grp: 0 };
+    let rows = [row("a", true), row("b", false), row("a", false), row("c", false)];
+    let paths = ["a", "gone", "a", "b"].map(|name| dir.join(name));
+    assert_eq!(selection_indices(dir, &rows, &paths), vec![1, 2]);
+    assert!(selection_indices(dir, &rows, &[]).is_empty());
+    assert!(selection_indices(Path::new(r"C:\other"), &rows, &paths).is_empty());
 }
