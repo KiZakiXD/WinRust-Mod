@@ -83,19 +83,26 @@ fn from_utf16_bytes(b: &[u8]) -> String {
 fn string_values(r: HKEY, path: &str) -> Vec<(String, String)> {
     let mut out = vec![];
     let Some(k) = open(r, path, KEY_READ) else { return out };
-    for i in 0.. {
-        let mut name = vec![0u16; 16384];
+    let mut name = vec![0u16; 16384];
+    let mut data = vec![0u8; 32768];
+    let mut i = 0u32;
+    loop {
         let mut nlen = name.len() as u32;
-        let mut data = vec![0u8; 32768];
         let mut dlen = data.len() as u32;
         let mut ty = 0u32;
         let rc = unsafe { RegEnumValueW(k, i, name.as_mut_ptr(), &mut nlen, null_mut(), &mut ty, data.as_mut_ptr(), &mut dlen) };
+        if rc == 234 /* ERROR_MORE_DATA */ {
+            if (dlen as usize) > data.len() { data.resize(dlen as usize + 2, 0); }
+            if (nlen as usize) >= name.len() { name.resize(nlen as usize + 2, 0); }
+            continue;
+        }
         if rc != 0 {
-            break; // ERROR_NO_MORE_ITEMS или ошибка — дальше читать нечего
+            break; // ERROR_NO_MORE_ITEMS
         }
         if ty == REG_SZ || ty == REG_EXPAND_SZ {
             out.push((String::from_utf16_lossy(&name[..nlen as usize]), from_utf16_bytes(&data[..dlen as usize])));
         }
+        i += 1;
     }
     unsafe { RegCloseKey(k) };
     out
@@ -104,11 +111,17 @@ fn string_values(r: HKEY, path: &str) -> Vec<(String, String)> {
 /// Включён ли элемент: в StartupApproved выключенному соответствует нечётный первый байт (0x03).
 fn approved_enabled(hklm: bool, kind: &str, name: &str) -> bool {
     let Some(k) = open(root(hklm), &format!(r"{APPROVED}\{kind}"), KEY_READ) else { return true };
-    let mut buf = [0u8; 12];
-    let mut len = buf.len() as u32;
-    let rc = unsafe { RegQueryValueExW(k, w(name).as_ptr(), null_mut(), null_mut(), buf.as_mut_ptr(), &mut len) };
+    let mut len = 0u32;
+    let rc = unsafe { RegQueryValueExW(k, w(name).as_ptr(), null_mut(), null_mut(), null_mut(), &mut len) };
+    let flag = if rc == 0 && len != 0 {
+        let mut buf = vec![0u8; len as usize];
+        let mut len2 = len;
+        let rc = unsafe { RegQueryValueExW(k, w(name).as_ptr(), null_mut(), null_mut(), buf.as_mut_ptr(), &mut len2) };
+        (rc == 0 && len2 != 0).then(|| buf[0])
+    } else {
+        None
+    };
     unsafe { RegCloseKey(k) };
-    let flag = (rc == 0 && len != 0).then_some(buf[0]);
     approval_flag_enabled(flag)
 }
 
@@ -308,23 +321,30 @@ fn subkeys(r: HKEY, path: &str) -> Vec<String> {
 /// Имена всех значений ключа (любого типа).
 fn value_names(k: HKEY) -> Vec<String> {
     let mut out = vec![];
-    for i in 0.. {
-        let mut name = [0u16; 512];
+    let mut name = vec![0u16; 16384];
+    let mut i = 0u32;
+    loop {
         let mut n = name.len() as u32;
-        if unsafe { RegEnumValueW(k, i, name.as_mut_ptr(), &mut n, null_mut(), null_mut(), null_mut(), null_mut()) } != 0 {
+        let rc = unsafe { RegEnumValueW(k, i, name.as_mut_ptr(), &mut n, null_mut(), null_mut(), null_mut(), null_mut()) };
+        if rc == 234 /* ERROR_MORE_DATA */ {
+            if (n as usize) >= name.len() { name.resize(n as usize + 2, 0); }
+            continue;
+        }
+        if rc != 0 {
             break;
         }
         out.push(String::from_utf16_lossy(&name[..n as usize]));
+        i += 1;
     }
     out
 }
+
 
 /// Сторонняя ли служба: программа не из папки Windows и не svchost.
 pub fn third_party_image(image: &str) -> bool {
     let i = image.to_lowercase();
     !(i.is_empty() || i.contains("\\windows\\") || i.starts_with("system32") || i.starts_with("\\systemroot") || i.starts_with("%systemroot%") || i.contains("svchost.exe"))
 }
-
 fn services() -> Vec<Item> {
     let ours = open(HKEY_LOCAL_MACHINE, SVC_OFF, KEY_READ).map_or(vec![], |k| {
         let v = value_names(k);
