@@ -108,7 +108,7 @@ pub fn auto_loop() {
     let total = total_ram();
     let mut last: Option<std::time::Instant> = None;
     loop {
-        thread::sleep(Duration::from_secs(10));
+        thread::sleep(Duration::from_secs(if crate::power::hemat() { 30 } else { 10 }));
         if !auto_on() || last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             continue;
         }

@@ -36,7 +36,7 @@ pub const SHARED_FILES: &[&str] = &[
     "style.txt", "colors.txt", "side.txt", "autohide.txt", "bar-size.txt", "icon-size.txt",
     "bar-opacity.txt", "align-left.txt", "start-left.txt", "floating.txt", "themes.txt",
     "lang.txt", "glass.txt", "dock-apps.txt", "oxid-welcome.txt", "icons.txt",
-    "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "ui-font.txt",
+    "windows-looks.txt", "tray-all.txt", "power-profile.txt", "alttab-monitor.txt", "ui-font.txt",
 ];
 
 /// %ProgramData%\WinRust, where shared look and bar settings live.
@@ -1573,7 +1573,7 @@ mod tests {
         for &name in SHARED_FILES {
             assert!(seen.insert(name), "duplicate shared file {name}");
         }
-        for required in ["icons.txt", "windows-looks.txt", "tray-all.txt", "alttab-monitor.txt", "style.txt", "colors.txt", "ui-font.txt"] {
+        for required in ["icons.txt", "windows-looks.txt", "tray-all.txt", "power-profile.txt", "alttab-monitor.txt", "style.txt", "colors.txt", "ui-font.txt"] {
             assert!(seen.contains(required), "missing shared file {required}");
         }
         assert!(ICON_SIZES.iter().all(|&v| valid_icon_size(v) == Some(v)));

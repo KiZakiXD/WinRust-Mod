@@ -195,10 +195,10 @@ impl Surface {
     }
 
     /// `sound`: the same video on two displays must be heard once.
-    /// `on_dc`: the speed is capped at 100% on battery (Live::battery >= 1): 200% is 2x decode.
-    fn apply(&self, live: &Live, sound: bool, on_dc: bool) {
+    /// `cap_speed`: the speed is capped at 100% (on battery with Live::battery >= 1, or Hemat): 200% is 2x decode.
+    fn apply(&self, live: &Live, sound: bool, cap_speed: bool) {
         let e = &self.engine;
-        let speed = if on_dc && live.battery >= 1 { live.speed.min(100) } else { live.speed };
+        let speed = if cap_speed { live.speed.min(100) } else { live.speed };
         let rate = speed as f64 / 100.0;
         unsafe {
             let _ = e.SetMuted(!sound || live.volume == 0);
@@ -305,9 +305,9 @@ fn sync(surfaces: &mut Vec<Surface>, live: &Live, host: &mut Option<HWND>) -> bo
     changed
 }
 
-fn apply_all(surfaces: &[Surface], live: &Live, on_dc: bool) {
+fn apply_all(surfaces: &[Surface], live: &Live, cap_speed: bool) {
     for (i, s) in surfaces.iter().enumerate() {
-        s.apply(live, !surfaces[..i].iter().any(|o| o.video == s.video), on_dc);
+        s.apply(live, !surfaces[..i].iter().any(|o| o.video == s.video), cap_speed);
     }
 }
 
@@ -347,29 +347,37 @@ fn main() -> windows_core::Result<()> {
                     }
                     let power = winrust_common::power::power_state();
                     let on_dc = power.is_some_and(|p| !p.ac);
+                    // Hemat raises the floor, never lowers what the user set explicitly:
+                    // saver pauses, speed caps at 100, a video taller than 1080 or faster
+                    // than 30 fps pauses on battery. Manual Seimbang/Estetik is the way out.
+                    let hemat = winrust_common::power::hemat();
+                    let battery = if hemat { live.battery.max(1) } else { live.battery };
+                    let max_height = if hemat && live.max_height_dc == 0 { 1080 } else { live.max_height_dc };
+                    let max_fps = if hemat && live.max_fps_dc == 0 { 30 } else { live.max_fps_dc };
+                    let cap_speed = hemat || (on_dc && battery >= 1);
                     let ac_changed = was_ac.replace(!on_dc) != Some(!on_dc);
                     // displays and dead surfaces change rarely: enumerating them every tick was
                     // most of the tick's work. A plugged-in display gets its wallpaper within 4 s.
                     if edited || last_sync.is_none_or(|t: std::time::Instant| t.elapsed() >= std::time::Duration::from_secs(4)) {
                         last_sync = Some(std::time::Instant::now());
                         if sync(&mut surfaces, &live, &mut host) || edited || ac_changed {
-                            apply_all(&surfaces, &live, on_dc);
+                            apply_all(&surfaces, &live, cap_speed);
                         }
                     } else if ac_changed {
-                        apply_all(&surfaces, &live, on_dc); // the speed cap follows the charger
+                        apply_all(&surfaces, &live, cap_speed); // the speed cap follows the charger
                     }
                     // cheap checks first; the window enumeration only runs if the answer is not
                     // already "pause". Lock pauses unconditionally: nobody sees the desktop.
                     let locked = winrust_common::power::session_locked();
-                    let saver = live.battery >= 1 && power.is_some_and(|p| p.saver);
-                    let dc = live.battery >= 2 && on_dc;
+                    let saver = battery >= 1 && power.is_some_and(|p| p.saver);
+                    let dc = battery >= 2 && on_dc;
                     let game = winrust_common::eco::game_on();
                     // #1232: another engine in the same WorkerW wins; we pause and
                     // hide instead of fighting it for the desktop
                     let foreign = host.filter(|h| IsWindow(*h) != 0).is_some_and(foreign_wallpaper);
                     let rects = if locked || saver || dc || foreign || (live.pause && game) { vec![] } else { covering_rects() };
                     for s in &surfaces {
-                        let oversize = on_dc && ((live.max_height_dc > 0 && s.native_height().is_some_and(|h| h > live.max_height_dc)) || (live.max_fps_dc > 0 && s.native_fps().is_some_and(|f| f > live.max_fps_dc)));
+                        let oversize = on_dc && ((max_height > 0 && s.native_height().is_some_and(|h| h > max_height)) || (max_fps > 0 && s.native_fps().is_some_and(|f| f > max_fps)));
                         let hidden = live.pause && (game || coverage_pct(&rects, s.display.rect) >= 90);
                         s.pause(locked || saver || dc || foreign || oversize || hidden);
                         s.show(!foreign);
@@ -382,7 +390,7 @@ fn main() -> windows_core::Result<()> {
                 }
                 WM_LOADED if m.hwnd.is_null() => {
                     let on_dc = winrust_common::power::power_state().is_some_and(|p| !p.ac);
-                    apply_all(&surfaces, &live, on_dc);
+                    apply_all(&surfaces, &live, winrust_common::power::hemat() || (on_dc && live.battery >= 1));
                 }
                 _ => {
                     TranslateMessage(&m);

@@ -15,7 +15,7 @@ thread_local! {
 pub(super) unsafe fn clock_texts() -> (String, String) {
     let (off, h24) = clock_prefs();
     let t = display_now();
-    let seconds = if mac() { i18n::style::glass_cfg().seconds } else { SHOW_SECONDS.get() };
+    let seconds = (if mac() { i18n::style::glass_cfg().seconds } else { SHOW_SECONDS.get() }) && !i18n::power::hemat();
     clock_texts_for(&t, 0x0400, h24.unwrap_or(off.is_some()), seconds)
 }
 

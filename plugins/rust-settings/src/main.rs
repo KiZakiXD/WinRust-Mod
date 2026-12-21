@@ -115,6 +115,7 @@ enum Op {
     Screen,
     Sleep,
     Plan,
+    PowerProfile, // WinRust-Mod: Auto / Hemat / Seimbang / Estetik (common::power)
     Radio,  // Wi-Fi on/off
     Hidden, // asks for the name of a hidden network
     Nop, // a live value that does nothing when clicked

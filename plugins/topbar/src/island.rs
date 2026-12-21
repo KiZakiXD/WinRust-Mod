@@ -22,14 +22,16 @@ const POLL_MS: u64 = 1500; // an open island reads the media at least this often
 const POLL_REST_MS: u64 = 20000; // a closed one only as a net under those events: each read costs some 10 ms of processor
 /// How long the pointer rests on the edge before the island opens (IslandDelay): passing by does nothing.
 fn dwell_ms() -> u64 {
-    [240, 60, 600][crate::opt(Opt::IslandDelay).min(2) as usize]
+    let d = [240, 60, 600][crate::opt(Opt::IslandDelay).min(2) as usize];
+    if i18n::power::hemat() { d.max(240) } else { d }
 }
 /// The animation's pace (IslandSpeed): the spring runs on this many seconds per real second.
 fn speed() -> f32 {
-    [1.0, 1.8, 0.55][crate::opt(Opt::IslandSpeed).min(2) as usize]
+    // Hemat: a shorter animation, not a plainer one
+    if i18n::power::hemat() { 1.8 } else { [1.0, 1.8, 0.55][crate::opt(Opt::IslandSpeed).min(2) as usize] }
 }
 fn stats() -> bool {
-    crate::opt(Opt::IslandStats) != 0
+    crate::opt(Opt::IslandStats) != 0 && !i18n::power::hemat()
 }
 const GRACE_MS: u64 = 220; // and may leave an open island this long without closing it
 const IDLE_MS: u64 = 5000; // a pointer that lies still on the open island this long closes it: a player hides the pointer where it was left

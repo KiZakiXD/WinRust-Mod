@@ -523,7 +523,8 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
     let frame = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
     let cfg = winrust_common::style::glass_cfg();
     let light = winrust_common::style::mac_light();
-    let gpu = cfg.liquid && mat != Mat::Label;
+    // Hemat keeps the shape and colour, drops the blur/refraction render
+    let gpu = cfg.liquid && mat != Mat::Label && !winrust_common::power::hemat();
     if gpu {
         warm();
     }

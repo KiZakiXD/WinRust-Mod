@@ -90,7 +90,8 @@ fn thumb_size_file() -> PathBuf { icons_marker().with_file_name("folder-thumb-si
 fn thumbs_marker() -> PathBuf { icons_marker().with_file_name("folder-thumbs") }
 /// The size last picked, in logical pixels; 64 by default (the fixed 96 px of before on a 150% screen).
 fn saved_thumb_size() -> i32 {
-    fs::read_to_string(thumb_size_file()).ok().and_then(|s| s.trim().parse().ok()).filter(|v| THUMB_SIZES.contains(v)).unwrap_or(64)
+    let px = fs::read_to_string(thumb_size_file()).ok().and_then(|s| s.trim().parse().ok()).filter(|v| THUMB_SIZES.contains(v)).unwrap_or(64);
+    if winrust_common::power::hemat() { px.min(64) } else { px }
 }
 const GROUP_HEAD_PAD: i32 = 20; // top padding of the grouped icon view's pictures, so its 36 px date heading clears them
 thread_local! {

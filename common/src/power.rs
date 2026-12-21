@@ -94,9 +94,121 @@ pub fn sleep_now() {
     }
 }
 
+
+/// WinRust-Mod power profile: one mode the user picks, one effective profile
+/// every program reads. Auto adapts to any Windows laptop or PC: plugged in
+/// (or no battery at all) is full looks, on battery is balanced, Battery
+/// Saver or a low battery is Hemat. A manual mode locks it whatever the
+/// charger does. The preset only gates at read points; user config files
+/// are never rewritten by it, so switching back restores everything.
+// Declaration order is the packed cache encoding below: do not reorder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProfileMode { Auto, Hemat, Seimbang, Estetik }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile { Hemat, Seimbang, Estetik }
+
+impl ProfileMode {
+    pub fn name(self) -> &'static str {
+        match self { ProfileMode::Auto => "auto", ProfileMode::Hemat => "hemat", ProfileMode::Seimbang => "seimbang", ProfileMode::Estetik => "estetik" }
+    }
+    pub fn next(self) -> ProfileMode {
+        match self { ProfileMode::Auto => ProfileMode::Hemat, ProfileMode::Hemat => ProfileMode::Seimbang, ProfileMode::Seimbang => ProfileMode::Estetik, ProfileMode::Estetik => ProfileMode::Auto }
+    }
+}
+
+/// `mode=hemat` lines; anything unknown is ignored, a missing mode is Auto.
+pub fn parse_profile(text: &str) -> ProfileMode {
+    for l in text.lines() {
+        if let Some((k, v)) = l.split_once('=') {
+            if k.trim() == "mode" {
+                return match v.trim() {
+                    "hemat" => ProfileMode::Hemat,
+                    "seimbang" => ProfileMode::Seimbang,
+                    "estetik" => ProfileMode::Estetik,
+                    _ => ProfileMode::Auto,
+                };
+            }
+        }
+    }
+    ProfileMode::Auto
+}
+
+pub fn effective(mode: ProfileMode, p: Option<PowerState>) -> Profile {
+    match mode {
+        ProfileMode::Hemat => Profile::Hemat,
+        ProfileMode::Seimbang => Profile::Seimbang,
+        ProfileMode::Estetik => Profile::Estetik,
+        ProfileMode::Auto => match p {
+            Some(p) if p.saver || (!p.ac && p.percent.is_some_and(|n| n <= 25)) => Profile::Hemat,
+            Some(p) if p.ac => Profile::Estetik,
+            _ => Profile::Seimbang, // on battery, or the state could not be read
+        },
+    }
+}
+
+// Cached like style's flags: the file and the power state are read again at
+// most once a second, so paint paths may ask freely. Packed: mode in the
+// low bits, effective above them, u8::MAX = not read yet.
+static PROFILE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+static PROFILE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn profile_packed() -> (ProfileMode, Profile) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    if PROFILE.load(Relaxed) == u8::MAX || now.saturating_sub(PROFILE_AT.load(Relaxed)) > 1000 {
+        let mode = crate::style::read_file("power-profile.txt").map_or(ProfileMode::Auto, |t| parse_profile(&t));
+        let eff = effective(mode, power_state());
+        PROFILE.store(mode as u8 | (eff as u8) << 2, Relaxed);
+        PROFILE_AT.store(now.max(1), Relaxed);
+    }
+    let v = PROFILE.load(Relaxed);
+    let mode = [ProfileMode::Auto, ProfileMode::Hemat, ProfileMode::Seimbang, ProfileMode::Estetik][(v & 3) as usize];
+    let eff = [Profile::Hemat, Profile::Seimbang, Profile::Estetik][((v >> 2) & 3) as usize % 3];
+    (mode, eff)
+}
+
+pub fn profile_mode() -> ProfileMode { profile_packed().0 }
+pub fn profile() -> Profile { profile_packed().1 }
+pub fn hemat() -> bool { profile() == Profile::Hemat }
+
+pub fn set_profile_mode(mode: ProfileMode) -> io::Result<()> {
+    crate::style::write_file("power-profile.txt", &format!("mode={}\n", mode.name()))?;
+    PROFILE.store(u8::MAX, std::sync::atomic::Ordering::Relaxed); // read again at once
+    Ok(())
+}
+
+/// WM_POWERBROADCAST wParam values we act on. Raw numbers: the PBT_*
+/// constants live behind a windows-sys feature not every program enables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerEvent { Suspend, ResumeAutomatic, ResumeUser, Other }
+
+pub fn power_event(msg: u32, wp: usize) -> Option<PowerEvent> {
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    if msg != WM_POWERBROADCAST { return None; }
+    Some(match wp {
+        0x0004 => PowerEvent::Suspend,         // PBT_APMSUSPEND
+        0x0012 => PowerEvent::ResumeAutomatic, // PBT_APMRESUMEAUTOMATIC
+        0x0007 => PowerEvent::ResumeUser,      // PBT_APMRESUMESUSPEND
+        _ => PowerEvent::Other,
+    })
+}
+
+impl PowerEvent {
+    pub fn is_resume(self) -> bool {
+        matches!(self, PowerEvent::ResumeAutomatic | PowerEvent::ResumeUser)
+    }
+}
+
+/// ResumeAutomatic and ResumeUser arrive back to back for one wake-up;
+/// recovering twice only flickers. true = recover now.
+pub fn resume_due(last_ms: u64, now_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= 2_000
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Action;
+    use super::*;
 
     #[test]
     fn each_action_asks_for_the_right_thing() {
@@ -106,6 +218,39 @@ mod tests {
         assert_eq!(Action::Restart.shutdown_args_for(false), Some(&["/r", "/t", "0"][..]));
         assert_eq!(Action::SignOut.shutdown_args_for(false), Some(&["/l"][..]));
         assert_eq!(Action::Sleep.shutdown_args_for(false), None);
+    }
+
+    #[test]
+    fn profile_follows_the_charger() {
+        let ac = Some(PowerState { ac: true, saver: false, percent: Some(80) });
+        let pc = Some(PowerState { ac: true, saver: false, percent: None }); // a desktop: no battery
+        let dc = Some(PowerState { ac: false, saver: false, percent: Some(80) });
+        let low = Some(PowerState { ac: false, saver: false, percent: Some(25) });
+        let saver = Some(PowerState { ac: false, saver: true, percent: Some(80) });
+        assert_eq!(effective(ProfileMode::Auto, ac), Profile::Estetik);
+        assert_eq!(effective(ProfileMode::Auto, pc), Profile::Estetik);
+        assert_eq!(effective(ProfileMode::Auto, dc), Profile::Seimbang);
+        assert_eq!(effective(ProfileMode::Auto, low), Profile::Hemat);
+        assert_eq!(effective(ProfileMode::Auto, saver), Profile::Hemat);
+        assert_eq!(effective(ProfileMode::Auto, None), Profile::Seimbang);
+        assert_eq!(effective(ProfileMode::Hemat, ac), Profile::Hemat, "a manual mode locks it");
+        assert_eq!(parse_profile("mode=hemat\n"), ProfileMode::Hemat);
+        assert_eq!(parse_profile("junk\nmode=banana\n"), ProfileMode::Auto);
+        assert_eq!(parse_profile(""), ProfileMode::Auto);
+    }
+
+    #[test]
+    fn resume_events_are_classified_and_debounced() {
+        assert_eq!(power_event(0x0218, 0x0004), Some(PowerEvent::Suspend));
+        assert_eq!(power_event(0x0218, 0x0012), Some(PowerEvent::ResumeAutomatic));
+        assert_eq!(power_event(0x0218, 0x0007), Some(PowerEvent::ResumeUser));
+        assert_eq!(power_event(0x0218, 0x000A), Some(PowerEvent::Other));
+        assert_eq!(power_event(0x000F, 0x0007), None);
+        assert!(resume_due(0, 5));
+        assert!(!resume_due(1_000, 1_000));
+        assert!(!resume_due(1_000, 2_999));
+        assert!(resume_due(1_000, 3_000));
+        assert!(!resume_due(3_000, 1_000), "a clock going backwards is not due");
     }
 }
 

@@ -132,7 +132,7 @@ fn record(samples: &mut [u8; HISTORY], percent: u8) -> bool {
 }
 
 pub(crate) fn meter_width() -> i32 {
-    if crate::opt(Opt::CpuWidget) == 2 && !vert() { sc(30) } else { 0 }
+    if crate::opt(Opt::CpuWidget) == 2 && !vert() && !i18n::power::hemat() { sc(30) } else { 0 }
 }
 
 pub(crate) fn cpu_tip() -> String {
@@ -198,6 +198,8 @@ pub(crate) fn island_stats() -> String {
 }
 
 fn own() -> (Vec<String>, bool) {
+    // Hemat: no per-second widget reads or redraws; poll() clears the old texts once
+    if i18n::power::hemat() { return (vec![], false); }
     let mut changed = false;
     let mut v = Vec::new();
     let mut cpu: Option<String> = None;

@@ -88,7 +88,7 @@ unsafe fn follow() {
 
 unsafe fn ask(list: HWND) {
     let row = row_at(list);
-    if row < 0 || row == ROW.get() || off_marker().exists() || GetForegroundWindow() != GetAncestor(list, GA_ROOT) {
+    if row < 0 || row == ROW.get() || off_marker().exists() || winrust_common::power::hemat() || GetForegroundWindow() != GetAncestor(list, GA_ROOT) {
         return;
     }
     let path = super::ST.with(|c| c.try_borrow().ok().and_then(|st| st.rows.get(row as usize).filter(|r| !r.hdr && !r.dir).map(|r| st.dir.join(&r.name))));
