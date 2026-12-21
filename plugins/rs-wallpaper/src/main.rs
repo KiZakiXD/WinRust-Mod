@@ -7,7 +7,7 @@ use std::{ptr::null, ptr::null_mut, time::SystemTime};
 use windows::Win32::{Media::MediaFoundation::*, System::Com::*};
 use windows_core::{BSTR, Interface, implement};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, RECT},
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Gdi::*},
     System::{LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}},
     UI::{HiDpi::*, WindowsAndMessaging::*},
@@ -293,7 +293,7 @@ fn modified() -> Option<SystemTime> {
 }
 
 /// Makes the windows match the settings and the displays. true = something was made or removed.
-fn sync(surfaces: &mut Vec<Surface>, live: &Live, host: &mut Option<HWND>) -> bool {
+fn sync(surfaces: &mut Vec<Surface>, live: &Live, slot: &mut Option<HWND>) -> bool {
     let want: Vec<(Display, String)> = displays().into_iter().filter_map(|d| live.video_for(&d.key).map(|v| (d.clone(), v.to_string()))).collect();
     let before = surfaces.len();
     surfaces.retain(|s| unsafe { IsWindow(s.hwnd) != 0 } && want.iter().any(|(d, v)| *d == s.display && *v == s.video));
@@ -303,7 +303,7 @@ fn sync(surfaces: &mut Vec<Surface>, live: &Live, host: &mut Option<HWND>) -> bo
         return changed;
     }
     let Some(found) = host() else { return changed };
-    *host = Some(found);
+    *slot = Some(found);
     for (d, v) in missing {
         match Surface::new(found, d, v) {
             Ok(s) => {
