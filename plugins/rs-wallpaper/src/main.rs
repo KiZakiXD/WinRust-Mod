@@ -110,6 +110,27 @@ fn covering_rects() -> Vec<(i32, i32, i32, i32)> {
     v
 }
 
+/// A foreign live wallpaper (Wallpaper Engine, Lively) is rendering in the
+/// same WorkerW: a visible child that is not one of ours. The desktop's own
+/// icon view never lives in this WorkerW (host() picks the one behind it),
+/// so any foreign visible child is a wallpaper, not shell furniture.
+fn foreign_wallpaper(host: HWND) -> bool {
+    unsafe {
+        let mut child = GetWindow(host, GW_CHILD);
+        while !child.is_null() {
+            if IsWindowVisible(child) != 0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(child, &mut pid);
+                if pid != std::process::id() {
+                    return true;
+                }
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        false
+    }
+}
+
 /// How much of display `d` the rectangles hide, percent, by sampling a 24x14 grid of cell
 /// centres: overlaps count once, which a plain area sum would not. Pure, so it has tests.
 fn coverage_pct(rects: &[(i32, i32, i32, i32)], d: (i32, i32, i32, i32)) -> u32 {
@@ -234,6 +255,14 @@ impl Surface {
         }
     }
 
+    fn show(&self, on: bool) {
+        unsafe {
+            if (IsWindowVisible(self.hwnd) != 0) != on {
+                ShowWindow(self.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    }
+
     fn is_paused(&self) -> bool {
         unsafe { self.engine.IsPaused().as_bool() }
     }
@@ -253,7 +282,7 @@ fn modified() -> Option<SystemTime> {
 }
 
 /// Makes the windows match the settings and the displays. true = something was made or removed.
-fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> bool {
+fn sync(surfaces: &mut Vec<Surface>, live: &Live, host: &mut Option<HWND>) -> bool {
     let want: Vec<(Display, String)> = displays().into_iter().filter_map(|d| live.video_for(&d.key).map(|v| (d.clone(), v.to_string()))).collect();
     let before = surfaces.len();
     surfaces.retain(|s| unsafe { IsWindow(s.hwnd) != 0 } && want.iter().any(|(d, v)| *d == s.display && *v == s.video));
@@ -262,9 +291,10 @@ fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> bool {
     if missing.is_empty() {
         return changed;
     }
-    let Some(host) = host() else { return changed };
+    let Some(found) = host() else { return changed };
+    *host = Some(found);
     for (d, v) in missing {
-        match Surface::new(host, d, v) {
+        match Surface::new(found, d, v) {
             Ok(s) => {
                 surfaces.push(s);
                 changed = true;
@@ -296,6 +326,7 @@ fn main() -> windows_core::Result<()> {
         RegisterClassW(&wc);
 
         let mut surfaces = vec![];
+        let mut host: Option<HWND> = None;
         let (mut live, mut stamp) = (Live::load(), modified());
         let mut timer = SetTimer(null_mut(), 0, 1000, None);
         let mut last_sync: Option<std::time::Instant> = None;
@@ -321,7 +352,7 @@ fn main() -> windows_core::Result<()> {
                     // most of the tick's work. A plugged-in display gets its wallpaper within 4 s.
                     if edited || last_sync.is_none_or(|t: std::time::Instant| t.elapsed() >= std::time::Duration::from_secs(4)) {
                         last_sync = Some(std::time::Instant::now());
-                        if sync(&mut surfaces, &live) || edited || ac_changed {
+                        if sync(&mut surfaces, &live, &mut host) || edited || ac_changed {
                             apply_all(&surfaces, &live, on_dc);
                         }
                     } else if ac_changed {
@@ -333,11 +364,15 @@ fn main() -> windows_core::Result<()> {
                     let saver = live.battery >= 1 && power.is_some_and(|p| p.saver);
                     let dc = live.battery >= 2 && on_dc;
                     let game = winrust_common::eco::game_on();
-                    let rects = if locked || saver || dc || (live.pause && game) { vec![] } else { covering_rects() };
+                    // #1232: another engine in the same WorkerW wins; we pause and
+                    // hide instead of fighting it for the desktop
+                    let foreign = host.filter(|h| IsWindow(*h) != 0).is_some_and(foreign_wallpaper);
+                    let rects = if locked || saver || dc || foreign || (live.pause && game) { vec![] } else { covering_rects() };
                     for s in &surfaces {
                         let oversize = on_dc && ((live.max_height_dc > 0 && s.native_height().is_some_and(|h| h > live.max_height_dc)) || (live.max_fps_dc > 0 && s.native_fps().is_some_and(|f| f > live.max_fps_dc)));
                         let hidden = live.pause && (game || coverage_pct(&rects, s.display.rect) >= 90);
-                        s.pause(locked || saver || dc || oversize || hidden);
+                        s.pause(locked || saver || dc || foreign || oversize || hidden);
+                        s.show(!foreign);
                     }
                     // 1 look a second while it plays, one per 2 s while everything is paused:
                     // a covered desktop must not keep the package awake for a frozen frame

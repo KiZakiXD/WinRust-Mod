@@ -233,6 +233,10 @@ pub(super) fn rows() -> Vec<Row> {
     let mut rows = vec![
         Row::Header(t!("Живые обои", "Live wallpapers", ja: "ライブ壁紙", pt: "Planos de fundo animados", zh: "动态壁纸", es: "Fondos animados", de: "Live-Hintergründe", fr: "Fonds animés", tr: "Canlı duvar kâğıtları", tw: "動態桌布", ko: "라이브 배경 화면").into()),
         Row::Item(t!("Добавить видео…", "Add a video…", ja: "動画を追加…", pt: "Adicionar vídeo…", zh: "添加视频…", es: "Añadir un vídeo…", de: "Video hinzufügen …", fr: "Ajouter une vidéo…", tr: "Video ekle…", tw: "新增影片…", ko: "동영상 추가…").into(), String::new(), Cmd::AddVideo),
+        // #1232: wallpaper engines need Explorer's own desktop; the value is read
+        // at sign-in, so the row says so instead of looking dead until then
+        toggle_row(t!("Нативный рабочий стол (Wallpaper Engine)", "Native desktop (Wallpaper Engine)"), r"Software\rs-shell", "NativeDesktop", 1, 0),
+        Row::Info(t!("Применяется при следующем входе", "Applies at the next sign-in").into(), t!("Значки и меню — Windows, панель — WinRust", "Icons and menus are Windows', the bar is WinRust's").into()),
     ];
     let videos = videos();
     if videos.is_empty() {
