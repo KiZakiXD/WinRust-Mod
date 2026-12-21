@@ -842,6 +842,25 @@ unsafe fn appbar_new(hwnd: HWND) {
     watch_explorer(hwnd, EXP_TRAY.get());
 }
 
+unsafe fn resume_repaint(hwnd: HWND) {
+    thread_local! { static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    let now = now_ms();
+    if !i18n::power::resume_due(LAST.get(), now) { return; }
+    LAST.set(now);
+    liquid::refresh(hwnd);
+    reset_drift_gate();
+    DISPLAY_AT.set(now);
+    barmon::apply();
+    place(hwnd);
+    hide_taskbar_if_shown();
+    refresh_windows();
+    refresh_status();
+    fs_update(hwnd);
+    second::invalidate();
+    fly::invalidate();
+    InvalidateRect(hwnd, null(), 0);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) { drop_target::bar_press(msg == WM_LBUTTONDOWN); } // a held click of our own is no file drag
     if msg == i18n::shortcuts::msg() {
@@ -1224,6 +1243,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DISPLAY_AT.set(now_ms());
             barmon::apply(); // the chosen monitor may have come, gone or moved
             place(hwnd);
+        }
+        // The system woke up (#1071): the display, work area and glass may be
+        // stale in ways the 1 s tick does not cover. Same recovery as a
+        // display change, plus a full repaint; idempotent and debounced,
+        // because ResumeAutomatic and ResumeUser arrive back to back.
+        0x0218 => { // WM_POWERBROADCAST
+            if i18n::power::power_event(msg, wp).is_some_and(|e| e.is_resume()) && BAR.load(Relaxed) == hwnd as isize {
+                resume_repaint(hwnd);
+            }
+            return 1;
         }
         // the wallpaper changed: the glass shows the new one (a moment later, once it is on screen)
         WM_SETTINGCHANGE if wp == 0x14 && mac_dock() => {

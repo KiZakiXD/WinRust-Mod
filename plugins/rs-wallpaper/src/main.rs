@@ -16,6 +16,7 @@ use winrust_common::live_wallpaper::{self, Display, Live, displays, fill_crop};
 
 /// The video's size is known: the crop can be set.
 const WM_LOADED: u32 = WM_APP + 1;
+const WM_RESUMED: u32 = WM_APP + 2;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -33,6 +34,16 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
         }
         Ok(())
     }
+}
+
+/// Broadcasts go to top-level windows only; the surfaces are WorkerW
+/// children, so a hidden top-level listener forwards resume (#1071).
+unsafe extern "system" fn listener_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if winrust_common::power::power_event(msg, wp).is_some_and(|e| e.is_resume()) {
+        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_RESUMED, 0, 0) };
+        return 1;
+    }
+    unsafe { DefWindowProcW(h, msg, wp, lp) }
 }
 
 /// The window behind the desktop icons, asking the desktop to make it first.
@@ -324,6 +335,10 @@ fn main() -> windows_core::Result<()> {
         let class = wide("WinRustWallpaper");
         let wc = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: GetModuleHandleW(null()), lpszClassName: class.as_ptr(), hbrBackground: GetStockObject(BLACK_BRUSH) as _, ..std::mem::zeroed() };
         RegisterClassW(&wc);
+        let listener_class = wide("WinRustWallpaperListener");
+        let lwc = WNDCLASSW { lpfnWndProc: Some(listener_proc), hInstance: GetModuleHandleW(null()), lpszClassName: listener_class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&lwc);
+        let _listener = CreateWindowExW(0, listener_class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), GetModuleHandleW(null()), null());
 
         let mut surfaces = vec![];
         let mut host: Option<HWND> = None;
@@ -387,6 +402,17 @@ fn main() -> windows_core::Result<()> {
                     let ms = if !surfaces.is_empty() && surfaces.iter().all(|s| s.is_paused()) { 2000 } else { 1000 };
                     KillTimer(null_mut(), timer);
                     timer = SetTimer(null_mut(), 0, ms, None);
+                }
+                WM_RESUMED if m.hwnd.is_null() => {
+                    // Woke up (#1071): force the full sync on the next tick
+                    // instead of waiting out the 4 s cadence. The tick's lock
+                    // check still pauses under the lock screen.
+                    last_sync = None;
+                    was_ac = None;
+                    for s in &surfaces {
+                        InvalidateRect(s.hwnd, null(), 0);
+                    }
+                    PostThreadMessageW(GetCurrentThreadId(), WM_TIMER, 0, 0);
                 }
                 WM_LOADED if m.hwnd.is_null() => {
                     let on_dc = winrust_common::power::power_state().is_some_and(|p| !p.ac);

@@ -999,6 +999,12 @@ unsafe fn button_at(x: i32, y: i32) -> Option<(RECT, Btn)> {
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        0x0218 => { // WM_POWERBROADCAST: woke up, repaint (#1071)
+            if i18n::power::power_event(msg, wp).is_some_and(|e| e.is_resume()) {
+                InvalidateRect(h, null(), 0);
+            }
+            1
+        }
         WM_TIMER if wp == TIMER => {
             let t = now();
             let fs = fullscreen_app();

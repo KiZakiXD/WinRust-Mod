@@ -2556,6 +2556,35 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }
+            // Woke up (#1071): repaint and re-fit to the displays; the wallpaper
+            // bitmap is only re-rendered when the virtual screen changed size.
+            0x0218 => { // WM_POWERBROADCAST
+                if winrust_common::power::power_event(m, wp).is_some_and(|e| e.is_resume()) {
+                    if desk() {
+                        thread_local! { static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                        if winrust_common::power::resume_due(LAST.get(), now) {
+                            LAST.set(now);
+                            let (vx, vy, vw, vh) = virt();
+                            if WALL.get().1 != vw || WALL.get().2 != vh {
+                                reload_wall();
+                                SetWindowPos(h, HWND_BOTTOM, vx, vy, vw, vh, SWP_NOACTIVATE);
+                            }
+                            follow_wallpaper(h);
+                            let list = ST.with_borrow(|st| st.list);
+                            place_desk_list(list);
+                            desk::size_workerw(vw, vh);
+                            desk::check_live(h, list);
+                            desk_alpha::invalidate_wallpaper(list);
+                            InvalidateRect(list, ptr::null(), 1);
+                            InvalidateRect(h, ptr::null(), 1);
+                        }
+                    } else {
+                        InvalidateRect(h, ptr::null(), 1);
+                    }
+                }
+                1
+            }
             // mouse buttons 4 / 5 (and keyboard media keys) arrive as APPCOMMAND_BROWSER_BACKWARD / _FORWARD
             0x0319 if !desk() && matches!((lp >> 16) & 0x7FF, 1 | 2) => { nav(h, (lp >> 16) & 0x7FF == 1); 1 }
             // the list reports its button downs here: middle click on a folder row opens it in a new tab
