@@ -32,6 +32,13 @@ cherry-picked from pull requests the maintainer closed without merging
   the whole install.
 - After sleep, the bar, island, desktop and live wallpaper repaint and
   re-fit themselves.
+- Dynamic Island (Bar settings → Dynamic Island): music and
+  notifications first, then volume, brightness, charger, low battery,
+  Wi-Fi, Caps Lock and the timer, all from signals the bar already
+  has. The morph is one spring family with a two-way content fade, so
+  interrupting it bends instead of jumping. Master switch, per-function
+  switches and a no-animation option are in the same settings page;
+  off stops the island's timer and media watching too.
 - Lord look preset (Bar settings → Saved looks): one click for a dark
   glass dock at the bottom, big colour icons and CPU/RAM/network pills
   in the dock; a second click puts your old look back exactly. The
@@ -42,6 +49,12 @@ cherry-picked from pull requests the maintainer closed without merging
 
 Discord and other Electron/.NET apps keep running as usual; only the
 shell is replaced. Upstream license (MIT OR Apache-2.0) is unchanged.
+
+Download: upstream official builds live at
+https://github.com/The-Rustceeans/WinRust/releases/latest — this fork's
+own releases will appear at
+https://github.com/KiZakiXD/WinRust-Mod/releases once a build is
+verified on a real machine. There is no Mod installer yet.
 
 **Maintained by @kizakixd**
 

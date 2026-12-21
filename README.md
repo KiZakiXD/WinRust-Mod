@@ -30,6 +30,29 @@
 
 <p align="center"><b>English</b> · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.zh.md">简体中文</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a></p>
 
+## WinRust-Mod
+
+This fork is my own take on WinRust, built for me and my friends. Upstream does the heavy lifting — the shell, Explorer, search and Task Manager in Rust — and I keep the parts I care about: low idle CPU and battery use, a look that still feels good, and fixes for bugs that are still open upstream.
+
+What is different here:
+
+- **Power profiles** — Hemat, Seimbang and Estetik, picked by hand or following the charger. Hemat puts widgets, blur and polling to sleep; Estetik spends the power on looks.
+- **Lord look** — one click in Bar settings for a dark glass dock with big colour icons. One more click puts your old look back. It is a preset, not a lock-in.
+- **Dynamic Island** — music and notifications first, then volume, brightness, charger, Wi-Fi, Caps Lock and the timer. It morphs smoothly, and every part of it can be switched off, animation included. Off means off: no island, no timer watching for it.
+- **Quieter defaults** — no network auto-update, no mod store, no screenshot upload, and the irreversible purge is out of the payload.
+- **Live wallpaper that behaves** — it pauses on lock, on Battery Saver, behind a covered desktop, and when another wallpaper engine is already rendering.
+
+### Download
+
+- **Upstream WinRust (official):** [github.com/The-Rustceeans/WinRust/releases](https://github.com/The-Rustceeans/WinRust/releases/latest)
+- **WinRust-Mod (this fork):** [github.com/KiZakiXD/WinRust-Mod/releases](https://github.com/KiZakiXD/WinRust-Mod/releases) — no Mod installer yet. The first one lands there once the build is verified on a real machine; until then, the upstream download above is the one to use.
+
+Everything below is the upstream README, kept as it was. WinRust is by [The-Rustceeans](https://github.com/The-Rustceeans/WinRust) and stays under its MIT / Apache-2.0 license.
+
+**Maintained by @kizakixd**
+
+[GitHub](https://github.com/KiZakiXD) · [Instagram](https://instagram.com/iamkizakixd) · [Telegram](https://t.me/kizakixd)
+
 <p align="center"><img src="docs/screenshots/taskbar.webp" alt="WinRust desktop in the Normal theme: a dark bar along the top with app icons, CPU and memory widgets, and a clean Windows 11 wallpaper" width="100%"></p>
 
 > [!WARNING]
