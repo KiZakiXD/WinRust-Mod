@@ -316,6 +316,109 @@ fn hosts_block() -> String {
     s + HOSTS_END + "\r\n"
 }
 
+fn read_hosts_bytes(read: io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    match read {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_utf16_bom(bytes: &[u8], be: bool) -> Result<String, String> {
+    if bytes.len() & 1 != 0 {
+        return Err("invalid UTF-16 hosts file length".into());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+        .collect();
+    String::from_utf16(&units).map_err(|e| format!("invalid UTF-16 hosts file: {e}"))
+}
+
+fn encode_utf16_bom(text: &str, be: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(if be { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
+    }
+    out
+}
+
+/// Appends the DNS block while preserving the existing file bytes and encoding (UTF-8, ANSI, UTF-16LE/BE BOM).
+/// Returns `Ok(None)` when the block is already present.
+fn add_hosts_block(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let block = hosts_block();
+    let (bom, be) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => (Some(rest), false),
+        [0xFE, 0xFF, rest @ ..] => (Some(rest), true),
+        _ => (None, false),
+    };
+    if let Some(rest) = bom {
+        let text = decode_utf16_bom(rest, be)?;
+        if text.contains(HOSTS_BEGIN) {
+            return Ok(None);
+        }
+        let head = text.trim_end_matches(['\r', '\n']);
+        let next = if head.is_empty() { block } else { format!("{head}\r\n\r\n{block}") };
+        return Ok(Some(encode_utf16_bom(&next, be)));
+    }
+    if find_bytes(bytes, HOSTS_BEGIN.as_bytes()).is_some() {
+        return Ok(None);
+    }
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\r' | b'\n') {
+        end -= 1;
+    }
+    let mut out = Vec::with_capacity(end + 4 + block.len());
+    out.extend_from_slice(&bytes[..end]);
+    if end > 0 {
+        out.extend_from_slice(b"\r\n\r\n");
+    }
+    out.extend_from_slice(block.as_bytes());
+    Ok(Some(out))
+}
+
+/// Removes the DNS block while preserving the existing file bytes and encoding (UTF-8, ANSI, UTF-16LE/BE BOM).
+fn strip_hosts_block(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (bom, be) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => (Some(rest), false),
+        [0xFE, 0xFF, rest @ ..] => (Some(rest), true),
+        _ => (None, false),
+    };
+    if let Some(rest) = bom {
+        let text = decode_utf16_bom(rest, be)?;
+        return Ok(encode_utf16_bom(&strip_block(&text), be));
+    }
+    let (Some(a), Some(b)) = (find_bytes(bytes, HOSTS_BEGIN.as_bytes()), find_bytes(bytes, HOSTS_END.as_bytes())) else {
+        return Ok(bytes.to_vec());
+    };
+    if b < a {
+        return Ok(bytes.to_vec());
+    }
+    let mut end = b + HOSTS_END.len();
+    let rest = &bytes[end..];
+    end += if rest.starts_with(b"\r\n") { 2 } else { usize::from(rest.starts_with(b"\n")) };
+    let mut head_end = a;
+    while head_end > 0 && matches!(bytes[head_end - 1], b'\r' | b'\n') {
+        head_end -= 1;
+    }
+    let tail = &bytes[end..];
+    let mut out = Vec::with_capacity(head_end + 2 + tail.len());
+    out.extend_from_slice(&bytes[..head_end]);
+    if head_end > 0 {
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(tail);
+    Ok(out)
+}
+
 /// The hosts text without our block (and without the empty line we put before it).
 fn strip_block(text: &str) -> String {
     let (Some(a), Some(b)) = (text.find(HOSTS_BEGIN), text.find(HOSTS_END)) else { return text.to_string() };
@@ -504,14 +607,13 @@ fn apply_defender(log: &mut Log) -> Result<u32, String> {
 
 fn apply_dns(log: &mut Log) -> Result<u32, String> {
     let path = hosts_path();
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    if text.contains(HOSTS_BEGIN) {
+    let orig = read_hosts_bytes(fs::read(&path)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(new) = add_hosts_block(&orig)? else {
         println!("{}", t!("пропуск hosts: блок уже на месте", "skip   hosts: the block is already there", ja: "スキップ hosts: ブロックはすでにあります", pt: "ignorar hosts: o bloco já está lá", zh: "跳过   hosts：该区块已存在", es: "omite  hosts: el bloque ya está", de: "überspr. hosts: Der Block ist bereits vorhanden", fr: "ignoré   hosts : le blocage est déjà en place", tr: "atla   hosts: engelleme zaten var"));
         return Ok(0);
-    }
+    };
     log.line("hosts|block")?;
-    let new = format!("{}\r\n\r\n{}", text.trim_end_matches(['\r', '\n']), hosts_block());
-    let ok = fs::write(&path, new.trim_start_matches(['\r', '\n'])).is_ok();
+    let ok = fs::write(&path, &new).is_ok();
     let _ = run("ipconfig.exe", &["/flushdns"]);
     println!("{}", tf!("{0}  hosts: заблокировано доменов: {1}", "{0}  hosts: {1} domains blocked", ja: "{0}  hosts: {1} 個のドメインをブロックしました", pt: "{0}  hosts: {1} domínios bloqueados", zh: "{0}  hosts：已拦截 {1} 个域名", es: "{0}  hosts: {1} dominios bloqueados", de: "{0}  hosts: {1} Domains blockiert", fr: "{0}  hosts : {1} domaines bloqués", tr: "{0}  hosts: {1} alan adı engellendi", done(ok), BLOCK.len()));
     Ok(!ok as u32)
@@ -662,7 +764,10 @@ fn restore_entry(entry: UndoEntry<'_>) -> bool {
         UndoEntry::DefenderExclusion { kind, value } => restore_defender_exclusion(kind, value, ps),
         UndoEntry::HostsBlock => {
             let path = hosts_path();
-            let ok = fs::read_to_string(&path).is_ok_and(|text| fs::write(&path, strip_block(&text)).is_ok());
+            let ok = fs::read(&path)
+                .ok()
+                .and_then(|bytes| strip_hosts_block(&bytes).ok())
+                .is_some_and(|restored| fs::write(&path, restored).is_ok());
             let _ = run("ipconfig.exe", &["/flushdns"]);
             ok
         }
@@ -896,6 +1001,37 @@ mod tests {
         assert_eq!(strip_block(&with_tail), "# Copyright\r\n127.0.0.1 localhost\r\n10.0.0.1 nas\r\n");
         assert_eq!(strip_block(&hosts_block()), "");
         assert_eq!(strip_block(orig), orig);
+    }
+
+    #[test]
+    fn read_hosts_treats_only_not_found_as_empty() {
+        assert_eq!(read_hosts_bytes(Err(io::ErrorKind::NotFound.into())).unwrap(), Vec::<u8>::new());
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
+            assert!(read_hosts_bytes(Err(kind.into())).is_err());
+        }
+    }
+
+    #[test]
+    fn hosts_bytes_preserve_ansi_and_utf16_round_trip() {
+        // CP1251 non-UTF-8 comment + localhost mapping
+        let ansi = b"# \xcf\xf0\xe8\xec\xe5\xf7\xe0\xed\xe8\xe5\r\n127.0.0.1 localhost\r\n";
+        let ansi_with = add_hosts_block(ansi).unwrap().unwrap();
+        assert_eq!(add_hosts_block(&ansi_with).unwrap(), None);
+        assert_eq!(strip_hosts_block(&ansi_with).unwrap(), ansi);
+
+        // UTF-16LE BOM and UTF-16BE BOM
+        for be in [false, true] {
+            let text = "# Примечание\r\n127.0.0.1 localhost\r\n";
+            let orig = encode_utf16_bom(text, be);
+            let with = add_hosts_block(&orig).unwrap().unwrap();
+            assert_eq!(add_hosts_block(&with).unwrap(), None);
+            assert_eq!(strip_hosts_block(&with).unwrap(), orig);
+        }
+
+        // Missing/empty hosts file
+        let empty_with = add_hosts_block(&[]).unwrap().unwrap();
+        assert_eq!(empty_with, hosts_block().as_bytes());
+        assert_eq!(strip_hosts_block(&empty_with).unwrap(), Vec::<u8>::new());
     }
 
     #[test]
